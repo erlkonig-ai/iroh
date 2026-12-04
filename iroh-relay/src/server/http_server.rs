@@ -6,7 +6,10 @@
 //!
 //! For a complete relay server implementation, see the parent [`server`](super) module.
 
-use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, convert::Infallible, future::Future, net::SocketAddr, pin::Pin,
+    sync::Arc, time::Duration,
+};
 
 use bytes::Bytes;
 use derive_more::Debug;
@@ -32,15 +35,15 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{Instrument, debug, error, info, info_span, trace, warn};
 
 use super::{
-    AllowAll, ClientRequest, DynAccessControl, SpawnError, clients::Clients,
+    AllowAll, ClientRequest, DynAccessControl, SpawnError, clients::Clients, directory::Directory,
     streams::InvalidBucketConfig,
 };
 use crate::{
     KeyCache,
     defaults::{DEFAULT_KEY_CACHE_CAPACITY, timeouts::SERVER_WRITE_TIMEOUT},
     http::{
-        CLIENT_AUTH_HEADER, ProtocolVersion, RELAY_PATH, SUPPORTED_WEBSOCKET_VERSION,
-        WEBSOCKET_UPGRADE_PROTOCOL,
+        CLIENT_AUTH_HEADER, DIRECTORY_PATH, ProtocolVersion, RELAY_PATH,
+        SUPPORTED_WEBSOCKET_VERSION, WEBSOCKET_UPGRADE_PROTOCOL,
     },
     protos::{handshake, relay::MAX_FRAME_SIZE, streams::WsBytesFramed},
     server::{
@@ -354,6 +357,10 @@ pub(super) struct ServerBuilder {
     access: Arc<dyn DynAccessControl>,
     metrics: Option<Arc<Metrics>>,
     establish_timeout: Duration,
+    /// New connections per second and the burst, if accepting is rate limited.
+    accept_limit: Option<(f64, usize)>,
+    /// The signed-address directory served under [`DIRECTORY_PATH`].
+    directory: Option<Arc<Directory>>,
 }
 
 impl ServerBuilder {
@@ -369,7 +376,22 @@ impl ServerBuilder {
             access: Arc::new(AllowAll),
             metrics: None,
             establish_timeout: ESTABLISH_TIMEOUT,
+            accept_limit: None,
+            directory: None,
         }
+    }
+
+    /// Accepts at most `burst` new connections at once and `per_second` on average;
+    /// a connection over the limit is closed before anything is read from it.
+    pub(super) fn accept_limit(mut self, per_second: f64, burst: usize) -> Self {
+        self.accept_limit = Some((per_second, burst.max(1)));
+        self
+    }
+
+    /// Serves the signed-address directory under [`DIRECTORY_PATH`].
+    pub(super) fn directory(mut self, directory: Arc<Directory>) -> Self {
+        self.directory = Some(directory);
+        self
     }
 
     /// Sets the metrics collector.
@@ -442,7 +464,7 @@ impl ServerBuilder {
     pub(super) async fn spawn(self) -> Result<Server, SpawnError> {
         let cancel_token = CancellationToken::new();
 
-        let service = RelayService::new(
+        let mut service = RelayService::new(
             self.handlers,
             self.headers,
             self.client_rx_ratelimit,
@@ -450,6 +472,17 @@ impl ServerBuilder {
             self.access,
             self.metrics.unwrap_or_default(),
         );
+        if let Some(directory) = self.directory {
+            Arc::get_mut(&mut service.0)
+                .expect("the service is not shared yet")
+                .directory = Some(directory);
+        }
+        let mut accept_bucket = self.accept_limit.map(|(per_second, burst)| AcceptBucket {
+            per_second,
+            burst: burst as f64,
+            tokens: burst as f64,
+            at: tokio::time::Instant::now(),
+        });
 
         let addr = self.addr;
         let tls_config = self.tls_config;
@@ -488,6 +521,13 @@ impl ServerBuilder {
                         }
                         res = listener.accept() => match res {
                             Ok((stream, peer_addr)) => {
+                                if let Some(bucket) = accept_bucket.as_mut()
+                                    && !bucket.take(tokio::time::Instant::now())
+                                {
+                                    debug!("connection from {peer_addr} over the accept limit, closed");
+                                    drop(stream);
+                                    continue;
+                                }
                                 debug!("connection opened from {peer_addr}");
                                 let tls_config = tls_config.clone();
                                 let service = service.clone();
@@ -520,6 +560,30 @@ impl ServerBuilder {
     }
 }
 
+/// A token bucket for accepting connections.
+#[derive(Debug)]
+struct AcceptBucket {
+    per_second: f64,
+    burst: f64,
+    tokens: f64,
+    at: tokio::time::Instant,
+}
+
+impl AcceptBucket {
+    /// Takes a token if one is there, after adding what was earned since the last call.
+    fn take(&mut self, now: tokio::time::Instant) -> bool {
+        let earned = now.saturating_duration_since(self.at).as_secs_f64() * self.per_second;
+        self.tokens = (self.tokens + earned).min(self.burst);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// The hyper Service that serves the actual relay endpoints.
 ///
 /// This service can be used standalone or embedded into an existing HTTP server.
@@ -536,6 +600,7 @@ struct Inner {
     key_cache: KeyCache,
     access: Arc<dyn DynAccessControl>,
     metrics: Arc<Metrics>,
+    directory: Option<Arc<Directory>>,
 }
 
 #[stack_error(derive, add_meta)]
@@ -742,7 +807,7 @@ impl RelayServiceWithNotify {
 impl Service<Request<Incoming>> for RelayServiceWithNotify {
     type Response = Response<BytesBody>;
     type Error = HyperError;
-    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn call(&self, req: Request<Incoming>) -> Self::Future {
         // Create a client if the request hits the relay endpoint.
@@ -764,9 +829,21 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
                     .body(body_full(e.to_string())),
             }
             .map_err(Into::into);
-            return std::future::ready(response);
+            return Box::pin(std::future::ready(response));
         }
         // Otherwise handle the relay connection as normal.
+
+        // The signed-address directory, if this relay serves one.
+        if let Some(directory) = &self.service.0.directory {
+            let path = req.uri().path();
+            if path.len() > DIRECTORY_PATH.len()
+                && path.starts_with(DIRECTORY_PATH)
+                && path.as_bytes()[DIRECTORY_PATH.len()] == b'/'
+            {
+                let response = self.service.0.default_response();
+                return Box::pin(directory.clone().handle(req, response));
+            }
+        }
 
         // Check all other possible endpoints.
         let uri = req.uri().clone();
@@ -777,7 +854,7 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
             .get(&(req.method().clone(), uri.path()))
         {
             let response = handler(req, self.service.0.default_response());
-            return std::future::ready(response);
+            return Box::pin(std::future::ready(response));
         }
 
         // Otherwise return 404
@@ -785,7 +862,7 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
             .service
             .0
             .not_found_fn(req, self.service.0.default_response());
-        std::future::ready(response)
+        Box::pin(std::future::ready(response))
     }
 }
 
@@ -934,6 +1011,7 @@ impl RelayService {
             key_cache,
             access,
             metrics,
+            directory: None,
         }))
     }
 

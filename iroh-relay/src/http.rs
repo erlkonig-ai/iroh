@@ -13,6 +13,9 @@ pub(crate) const SUPPORTED_WEBSOCKET_VERSION: &str = "13";
 pub const RELAY_PATH: &str = "/relay";
 /// The HTTP path under which the relay allows doing latency queries for testing.
 pub const RELAY_PROBE_PATH: &str = "/ping";
+/// The HTTP path of the signed-address directory a relay may serve on its own origin:
+/// `PUT` and `GET` on `/statements/<endpoint id>`.
+pub const DIRECTORY_PATH: &str = "/statements";
 
 /// The HTTP header name for relay client authentication
 ///

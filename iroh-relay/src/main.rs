@@ -19,7 +19,7 @@ use iroh_relay::{
     },
     server::{
         self as relay, Access, AccessControl, AcmeConfig, ClientRateLimit, ClientRequest,
-        DEFAULT_CERT_RELOAD_INTERVAL, QuicConfig, reloading_resolver,
+        DEFAULT_CERT_RELOAD_INTERVAL, DirectoryConfig, QuicConfig, reloading_resolver,
     },
     tls::CaTlsConfig,
 };
@@ -156,6 +156,52 @@ struct Config {
     /// This controls which endpoints are allowed to relay connections, other endpoints are not controlled by this.
     #[serde(default)]
     access: AccessConfig,
+    /// The signed-address directory, served on this relay's origin under `/statements/`.
+    ///
+    /// Not served if absent.
+    directory: Option<DirectoryFileConfig>,
+}
+
+/// The `[directory]` section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DirectoryFileConfig {
+    /// File the accepted statements and their high-water marks are kept in across
+    /// restarts. In memory only if absent.
+    state_path: Option<PathBuf>,
+    /// How many endpoints the directory keeps. Defaults to 100 000.
+    max_endpoints: Option<usize>,
+    /// How many statements one endpoint may publish in a burst. Defaults to 4.
+    put_burst: Option<u32>,
+    /// Seconds to earn one more publication. Defaults to 60.
+    put_refill_secs: Option<u64>,
+    /// Days an endpoint is remembered after its newest statement expired. Defaults to 30.
+    mark_retention_days: Option<u64>,
+}
+
+impl DirectoryFileConfig {
+    fn build(&self) -> Result<DirectoryConfig> {
+        let mut config = DirectoryConfig::default();
+        config.state_path = self.state_path.clone();
+        if let Some(max) = self.max_endpoints {
+            config.max_endpoints = max;
+        }
+        if let Some(burst) = self.put_burst {
+            if burst == 0 {
+                bail_any!("directory.put_burst must be at least 1");
+            }
+            config.put_burst = burst;
+        }
+        if let Some(secs) = self.put_refill_secs {
+            if secs == 0 {
+                bail_any!("directory.put_refill_secs must be at least 1");
+            }
+            config.put_refill = std::time::Duration::from_secs(secs);
+        }
+        if let Some(days) = self.mark_retention_days {
+            config.mark_retention = std::time::Duration::from_secs(days * 24 * 60 * 60);
+        }
+        Ok(config)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -364,6 +410,7 @@ impl Default for Config {
             metrics_bind_addr: None,
             key_cache_capacity: Default::default(),
             access: AccessConfig::Everyone,
+            directory: None,
         }
     }
 }
@@ -511,10 +558,13 @@ where
 struct Limits {
     /// Rate limit for accepting new connection. Unlimited if not set.
     accept_conn_limit: Option<f64>,
-    /// Burst limit for accepting new connection. Unlimited if not set.
+    /// Burst limit for accepting new connections. Defaults to 1 when `accept_conn_limit` is set.
     accept_conn_burst: Option<usize>,
     /// Rate limiting configuration per client.
     client: Option<PerClientRateLimitConfig>,
+    /// How many relay connections one endpoint (key handle) may hold at once.
+    /// Unlimited if not set.
+    connections_per_endpoint: Option<usize>,
 }
 
 /// Rate limit configuration for each connected client.
@@ -575,13 +625,12 @@ async fn main() -> Result<()> {
         .with(EnvFilter::from_default_env())
         .init();
 
-    // Install `ring` as default crypto provider for rustls.
-    // This helps when both the tls-ring and tls-aws-lc-rs features are enabled,
-    // otherwise some crypto operations would panic because rustls can't determine
-    // a default provider.
-    // `ring` is enabled by the `tls-ring` feature, which is included in the `server` feature,
-    // which is required for the main.rs binary. Therefore, this does not need any feature flags.
-    rustls::crypto::ring::default_provider()
+    // Both ring and aws-lc-rs are linked (ring for ACME's own signing), so rustls has no
+    // default of its own and would panic wherever a config is built without one. The
+    // default is aws-lc-rs offering the hybrid post-quantum key exchange first.
+    crypto_provider()
+        .as_ref()
+        .clone()
         .install_default()
         .expect("failed to set default crypto provider");
 
@@ -617,13 +666,24 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// The relay's TLS provider: aws-lc-rs, offering the hybrid X25519MLKEM768 key exchange
+/// and then X25519, so a client offering the hybrid gets it and any other client still
+/// gets X25519. Used for HTTPS, for QUIC address discovery (which takes the same server
+/// config) and for the ACME client; ACME's own account and certificate keys are ring's.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+    ];
+    Arc::new(provider)
+}
+
 async fn load_cert_config(tls: &TlsConfig) -> Result<relay::CertConfig> {
-    let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocols supported by ring")
-    .with_no_client_auth();
+    let server_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("protocols supported by aws-lc-rs")
+        .with_no_client_auth();
     let cert_config = match tls.cert_mode {
         CertMode::Manual => {
             let cert_path = tls.cert_path();
@@ -759,6 +819,13 @@ async fn build_relay_config(cfg: Config) -> Result<relay::ServerConfig> {
             out.accept_conn_limit = limits.accept_conn_limit;
             out.accept_conn_burst = limits.accept_conn_burst;
             out.client_rx = client_rx;
+            out.connections_per_endpoint = match limits.connections_per_endpoint {
+                Some(n) => Some(
+                    std::num::NonZeroUsize::new(n)
+                        .std_context("connections_per_endpoint must be at least 1")?,
+                ),
+                None => None,
+            };
             out
         }
         None => Default::default(),
@@ -770,6 +837,7 @@ async fn build_relay_config(cfg: Config) -> Result<relay::ServerConfig> {
         relay_config.limits = limits;
         relay_config.key_cache_capacity = cfg.key_cache_capacity;
         relay_config.access = cfg.access.clone().try_into()?;
+        relay_config.directory = cfg.directory.as_ref().map(|d| d.build()).transpose()?;
         Some(relay_config)
     } else {
         None
@@ -1020,7 +1088,11 @@ mod tests {
             .connect("localhost".try_into().unwrap(), tcp)
             .await
             .expect("tls handshake");
-        let group = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+        let group = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
         assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
         Ok(())
     }
@@ -1029,7 +1101,10 @@ mod tests {
     async fn test_directory_config() -> Result {
         let config = Config::from_str("")?;
         let relay_config = build_relay_config(config).await?;
-        assert!(relay_config.relay.unwrap().directory.is_none(), "off unless configured");
+        assert!(
+            relay_config.relay.unwrap().directory.is_none(),
+            "off unless configured"
+        );
 
         let config = Config::from_str(
             r#"

@@ -19,7 +19,7 @@ use std::{
     borrow::Cow,
     future::Future,
     net::SocketAddr,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
     pin::Pin,
     sync::{
@@ -64,6 +64,7 @@ use crate::{
 
 pub mod client;
 pub mod clients;
+mod directory;
 pub mod http_server;
 mod metrics;
 pub(crate) mod resolver;
@@ -72,6 +73,7 @@ pub mod streams;
 pub mod testing;
 
 pub use self::{
+    directory::DirectoryConfig,
     http_server::{Handlers, RelayService},
     metrics::{Metrics, RelayMetrics},
     resolver::{DEFAULT_CERT_RELOAD_INTERVAL, reloading_resolver},
@@ -145,6 +147,9 @@ pub struct RelayConfig {
     pub key_cache_capacity: Option<usize>,
     /// Access control for incoming connections.
     pub access: Arc<dyn DynAccessControl>,
+    /// The signed-address directory, served on the relay's own origin under
+    /// [`DIRECTORY_PATH`](crate::http::DIRECTORY_PATH). Not served if `None`.
+    pub directory: Option<DirectoryConfig>,
 }
 
 impl RelayConfig {
@@ -160,6 +165,7 @@ impl RelayConfig {
             limits: Limits::default(),
             key_cache_capacity: None,
             access: Arc::new(AllowAll),
+            directory: None,
         }
     }
 }
@@ -346,6 +352,71 @@ impl AccessControl for AllowAll {
     }
 }
 
+/// An [`AccessControl`] wrapper admitting at most `max` concurrent connections per
+/// endpoint, and asking `inner` about the rest.
+///
+/// It counts the connections it admitted and forgets them on
+/// [`AccessControl::on_disconnect`], so it must be the access control the server calls
+/// (it is, when set through [`Limits::connections_per_endpoint`]).
+#[derive(Debug)]
+pub struct LimitConnectionsPerEndpoint {
+    inner: Arc<dyn DynAccessControl>,
+    max: NonZeroUsize,
+    held: std::sync::Mutex<std::collections::HashMap<EndpointId, usize>>,
+}
+
+impl LimitConnectionsPerEndpoint {
+    /// Wraps `inner`, admitting at most `max` connections per endpoint.
+    pub fn new(inner: Arc<dyn DynAccessControl>, max: NonZeroUsize) -> Self {
+        Self {
+            inner,
+            max,
+            held: Default::default(),
+        }
+    }
+
+    fn try_reserve(&self, endpoint_id: EndpointId) -> bool {
+        let mut held = self.held.lock().expect("poisoned");
+        let count = held.entry(endpoint_id).or_default();
+        if *count >= self.max.get() {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    fn release(&self, endpoint_id: EndpointId) {
+        let mut held = self.held.lock().expect("poisoned");
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = held.entry(endpoint_id) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+impl AccessControl for LimitConnectionsPerEndpoint {
+    async fn on_connect(&self, request: &ClientRequest) -> Access {
+        let endpoint_id = request.endpoint_id();
+        if !self.try_reserve(endpoint_id) {
+            return Access::Deny {
+                reason: Some("too many connections for this endpoint".to_string()),
+            };
+        }
+        let access = self.inner.on_connect(request).await;
+        if !matches!(access, Access::Allow) {
+            self.release(endpoint_id);
+        }
+        access
+    }
+
+    fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId) {
+        self.release(endpoint_id);
+        self.inner.on_disconnect(endpoint_id, connection_id);
+    }
+}
+
 /// Access restriction for an endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
@@ -484,20 +555,27 @@ impl TlsConfig {
 }
 
 /// Rate limits.
-// TODO: accept_conn_limit and accept_conn_burst are not currently implemented.
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Limits {
     /// Rate limits for incoming traffic from a client connection.
     pub client_rx: Option<ClientRateLimit>,
-    /// Rate limit for accepting new connections. Unlimited if not set.
+    /// Rate limit for accepting new TCP connections on the relay's HTTP(S) socket, in
+    /// connections per second. Unlimited if not set.
     ///
-    /// Not currently implemented, setting this has no effect.
+    /// A connection over the limit is closed before anything is read from it. Requests
+    /// on a connection already accepted are not counted.
     pub accept_conn_limit: Option<f64>,
-    /// Burst limit for accepting new connections. Unlimited if not set.
-    ///
-    /// Not currently implemented, setting this has no effect.
+    /// Burst limit for accepting new connections. Defaults to one when only
+    /// [`Limits::accept_conn_limit`] is set.
     pub accept_conn_burst: Option<usize>,
+    /// How many relay connections one endpoint (one key handle) may hold at once.
+    /// Unlimited if not set.
+    ///
+    /// A further connection is denied at authorization, after the client proved its
+    /// key. Together with [`Limits::client_rx`], which limits each connection, this
+    /// bounds the traffic one key can push through the relay.
+    pub connections_per_endpoint: Option<NonZeroUsize>,
 }
 
 /// Per-client rate limit configuration.
@@ -667,6 +745,11 @@ pub enum SpawnError {
         #[error(std_err)]
         source: std::io::Error,
     },
+    #[error("Failed to open the directory's state")]
+    DirectoryState {
+        #[error(std_err)]
+        source: std::io::Error,
+    },
 }
 
 /// Server task errors
@@ -729,11 +812,18 @@ impl Server {
                 let key_cache_capacity = relay_config
                     .key_cache_capacity
                     .unwrap_or(DEFAULT_KEY_CACHE_CAPACITY);
+                let access = match relay_config.limits.connections_per_endpoint {
+                    Some(max) => {
+                        Arc::new(LimitConnectionsPerEndpoint::new(relay_config.access, max))
+                            as Arc<dyn DynAccessControl>
+                    }
+                    None => relay_config.access,
+                };
                 let mut builder = http_server::ServerBuilder::new(relay_bind_addr)
                     .metrics(metrics.server.clone())
                     .headers(headers)
                     .key_cache_capacity(key_cache_capacity)
-                    .access(relay_config.access)
+                    .access(access)
                     .request_handler(Method::GET, "/", Box::new(root_handler))
                     .request_handler(Method::GET, "/index.html", Box::new(root_handler))
                     .request_handler(Method::GET, RELAY_PROBE_PATH, Box::new(probe_handler))
@@ -741,6 +831,19 @@ impl Server {
                     .request_handler(Method::GET, "/healthz", Box::new(healthz_handler));
                 if let Some(cfg) = relay_config.limits.client_rx {
                     builder = builder.client_rx_ratelimit(cfg);
+                }
+                if let Some(rate) = relay_config.limits.accept_conn_limit {
+                    let burst = relay_config.limits.accept_conn_burst.unwrap_or(1);
+                    builder = builder.accept_limit(rate, burst);
+                }
+                if let Some(directory_config) = relay_config.directory {
+                    let directory = tokio::task::spawn_blocking(move || {
+                        directory::Directory::open(directory_config)
+                    })
+                    .await
+                    .map_err(|err| e!(SpawnError::DirectoryState, std::io::Error::other(err)))?
+                    .map_err(|err| e!(SpawnError::DirectoryState, err))?;
+                    builder = builder.directory(Arc::new(directory));
                 }
                 let (http_addr, tls_config) = match relay_config.tls {
                     Some(tls_config) => {
@@ -1690,7 +1793,12 @@ mod directory_route_tests {
         )])
     }
 
-    fn statement(identity: &Identity, port: u16, issued_at: u64, expires_at: u64) -> AddressStatement {
+    fn statement(
+        identity: &Identity,
+        port: u16,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> AddressStatement {
         AddressStatement::sign(identity, &data(port), issued_at, expires_at).expect("sign")
     }
 
@@ -1733,7 +1841,10 @@ mod directory_route_tests {
     }
 
     fn url(server: &Server, id: EndpointId) -> String {
-        format!("http://{}{DIRECTORY_PATH}/{id}", server.http_addr().unwrap())
+        format!(
+            "http://{}{DIRECTORY_PATH}/{id}",
+            server.http_addr().unwrap()
+        )
     }
 
     async fn put(server: &Server, id: EndpointId, body: Vec<u8>) -> StatusCode {
@@ -1747,11 +1858,7 @@ mod directory_route_tests {
     }
 
     async fn get(server: &Server, id: EndpointId) -> (StatusCode, Vec<Vec<u8>>) {
-        let response = http()
-            .get(url(server, id))
-            .send()
-            .await
-            .expect("get");
+        let response = http().get(url(server, id)).send().await.expect("get");
         let status = response.status();
         let body = response.bytes().await.unwrap();
         let statements = if status == StatusCode::OK {
@@ -1774,7 +1881,10 @@ mod directory_route_tests {
         assert_eq!(get(&server, id).await.0, StatusCode::NOT_FOUND);
 
         let s = statement(&identity, 1000, now(), now() + 15 * MINUTE);
-        assert_eq!(put(&server, id, s.as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(
+            put(&server, id, s.as_bytes().to_vec()).await,
+            StatusCode::OK
+        );
         let (status, held) = get(&server, id).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(held, vec![s.as_bytes().to_vec()]);
@@ -1827,7 +1937,10 @@ mod directory_route_tests {
 
         assert_eq!(get(&server, id).await.0, StatusCode::NOT_FOUND);
         assert_eq!(get(&server, other).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(put(&server, id, good.as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(
+            put(&server, id, good.as_bytes().to_vec()).await,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -1838,8 +1951,14 @@ mod directory_route_tests {
         let t = now();
         let older = statement(&identity, 1000, t - 2 * MINUTE, t + 15 * MINUTE);
         let newer = statement(&identity, 2000, t - MINUTE, t + 15 * MINUTE);
-        assert_eq!(put(&server, id, newer.as_bytes().to_vec()).await, StatusCode::OK);
-        assert_eq!(put(&server, id, older.as_bytes().to_vec()).await, StatusCode::CONFLICT);
+        assert_eq!(
+            put(&server, id, newer.as_bytes().to_vec()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            put(&server, id, older.as_bytes().to_vec()).await,
+            StatusCode::CONFLICT
+        );
         assert_eq!(get(&server, id).await.1, vec![newer.as_bytes().to_vec()]);
     }
 
@@ -1862,9 +1981,18 @@ mod directory_route_tests {
         let live = statement(&b, 3000, t, t + 15 * MINUTE);
 
         let server = spawn(config()).await;
-        assert_eq!(put(&server, a.endpoint_id(), older.as_bytes().to_vec()).await, StatusCode::OK);
-        assert_eq!(put(&server, a.endpoint_id(), short.as_bytes().to_vec()).await, StatusCode::OK);
-        assert_eq!(put(&server, b.endpoint_id(), live.as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(
+            put(&server, a.endpoint_id(), older.as_bytes().to_vec()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            put(&server, a.endpoint_id(), short.as_bytes().to_vec()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            put(&server, b.endpoint_id(), live.as_bytes().to_vec()).await,
+            StatusCode::OK
+        );
         server.shutdown().await.unwrap();
 
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1874,7 +2002,11 @@ mod directory_route_tests {
             vec![live.as_bytes().to_vec()],
             "the live statement is served after the restart"
         );
-        assert_eq!(get(&server, a.endpoint_id()).await.0, StatusCode::NOT_FOUND, "expired");
+        assert_eq!(
+            get(&server, a.endpoint_id()).await.0,
+            StatusCode::NOT_FOUND,
+            "expired"
+        );
         assert_eq!(
             put(&server, a.endpoint_id(), older.as_bytes().to_vec()).await,
             StatusCode::CONFLICT,
@@ -1884,7 +2016,10 @@ mod directory_route_tests {
 
         // A third start reads the compacted file the second one wrote.
         let server = spawn(config()).await;
-        assert_eq!(get(&server, b.endpoint_id()).await.1, vec![live.as_bytes().to_vec()]);
+        assert_eq!(
+            get(&server, b.endpoint_id()).await.1,
+            vec![live.as_bytes().to_vec()]
+        );
         assert_eq!(
             put(&server, a.endpoint_id(), older.as_bytes().to_vec()).await,
             StatusCode::CONFLICT
@@ -1902,26 +2037,47 @@ mod directory_route_tests {
         let identity = ml_dsa(7);
         let id = identity.endpoint_id();
         let t = now();
-        let s = |i: u64| statement(&identity, 1000 + i as u16, t - 10 * MINUTE + i, t + 15 * MINUTE);
+        let s = |i: u64| {
+            statement(
+                &identity,
+                1000 + i as u16,
+                t - 10 * MINUTE + i,
+                t + 15 * MINUTE,
+            )
+        };
 
         let mut forged = s(0).as_bytes().to_vec();
         let last = forged.len() - 1;
         forged[last] ^= 1;
         for _ in 0..5 {
-            assert_eq!(put(&server, id, forged.clone()).await, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                put(&server, id, forged.clone()).await,
+                StatusCode::BAD_REQUEST
+            );
         }
-        assert_eq!(put(&server, id, s(1).as_bytes().to_vec()).await, StatusCode::OK);
-        assert_eq!(put(&server, id, s(2).as_bytes().to_vec()).await, StatusCode::OK);
+        // ML-DSA signing is randomized: keep the bytes that were put.
+        let second = s(2);
+        assert_eq!(
+            put(&server, id, s(1).as_bytes().to_vec()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            put(&server, id, second.as_bytes().to_vec()).await,
+            StatusCode::OK
+        );
         assert_eq!(
             put(&server, id, s(3).as_bytes().to_vec()).await,
             StatusCode::TOO_MANY_REQUESTS
         );
-        assert_eq!(get(&server, id).await.1, vec![s(2).as_bytes().to_vec()]);
+        assert_eq!(get(&server, id).await.1, vec![second.as_bytes().to_vec()]);
 
         // Another handle has its own bucket.
         let other = ml_dsa(8);
         let o = statement(&other, 1000, t, t + 15 * MINUTE);
-        assert_eq!(put(&server, other.endpoint_id(), o.as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(
+            put(&server, other.endpoint_id(), o.as_bytes().to_vec()).await,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -1934,7 +2090,10 @@ mod directory_route_tests {
         let b = ml_dsa(10);
         let sa = statement(&a, 1000, t, t + 15 * MINUTE);
         let sb = statement(&b, 1000, t, t + 15 * MINUTE);
-        assert_eq!(put(&server, a.endpoint_id(), sa.as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(
+            put(&server, a.endpoint_id(), sa.as_bytes().to_vec()).await,
+            StatusCode::OK
+        );
         assert_eq!(
             put(&server, b.endpoint_id(), sb.as_bytes().to_vec()).await,
             StatusCode::SERVICE_UNAVAILABLE
@@ -1988,7 +2147,10 @@ mod directory_route_tests {
                 served += 1;
             }
         }
-        assert_eq!(served, 2, "the burst, then nothing at a rate of one per 1000 s");
+        assert_eq!(
+            served, 2,
+            "the burst, then nothing at a rate of one per 1000 s"
+        );
     }
 
     /// One key handle may hold at most `connections_per_endpoint` relay connections.
@@ -2006,12 +2168,15 @@ mod directory_route_tests {
         let relay_url: RelayUrl = format!("http://{}", server.http_addr().unwrap())
             .parse()
             .unwrap();
-        let tls = CaTlsConfig::default().client_config(default_provider()).unwrap();
+        let tls = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
         let key = SecretKey::from_bytes(&[12; 32]);
         let connect = |key: SecretKey| {
-            ClientBuilder::new(relay_url.clone(), key, iroh_dns::dns::DnsResolver::new())
-                .tls_client_config(tls.clone())
-                .connect()
+            let builder =
+                ClientBuilder::new(relay_url.clone(), key, iroh_dns::dns::DnsResolver::new())
+                    .tls_client_config(tls.clone());
+            async move { builder.connect().await }
         };
 
         let first = connect(key.clone()).await.expect("first connection");
@@ -2038,6 +2203,9 @@ mod directory_route_tests {
                 break;
             }
         }
-        assert!(admitted, "the slot is free again once the first connection ends");
+        assert!(
+            admitted,
+            "the slot is free again once the first connection ends"
+        );
     }
 }

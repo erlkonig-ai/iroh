@@ -588,13 +588,15 @@ impl std::error::Error for PutError {}
 /// its own; a reader checks what it serves for itself ([`select`]). The order comes from
 /// the signed `issued_at`, not from arrival or the directory's clock, so the directory
 /// cannot make an old statement newer. It can withhold, and it can serve an older
-/// statement that has not expired. It does not persist anything.
+/// statement that has not expired. It does not persist anything itself; a service that
+/// keeps the statements it accepted can hand them back with [`restore`](Self::restore).
 ///
 /// Expiry removes a statement from what is served, not from what has been seen: the
 /// directory remembers the greatest `issued_at` it has accepted per endpoint (one `u64`
 /// each, kept for the directory's lifetime) and refuses anything older, so a replay of
 /// an older, longer-lived statement is refused after the newer one expires. This
-/// binds only an honest directory, and only until it restarts.
+/// binds only an honest directory, and across a restart only if its statements were
+/// restored.
 #[derive(Debug, Default, Clone)]
 pub struct AddressDirectory {
     held: BTreeMap<EndpointId, Vec<AddressStatement>>,
@@ -621,6 +623,33 @@ impl AddressDirectory {
     ) -> Result<PutOutcome, PutError> {
         let statement =
             AddressStatement::verify(bytes, endpoint_id, now).map_err(PutError::Statement)?;
+        self.insert(statement, now)
+    }
+
+    /// Takes back a statement this directory accepted before, from its own record of
+    /// them (a restart).
+    ///
+    /// Unlike [`put`](Self::put), an expired statement is not refused: it is not served,
+    /// but its `issued_at` raises the endpoint's high-water mark, so an older statement
+    /// that has not expired is still refused after the restart. The signature is checked
+    /// as always, so the record can only carry marks the key holders signed.
+    pub fn restore(&mut self, bytes: &[u8], now: u64) -> Result<PutOutcome, PutError> {
+        let statement = AddressStatement::verify_signed(bytes).map_err(PutError::Statement)?;
+        self.insert(statement, now)
+    }
+
+    /// Whether the directory has accepted a statement for `endpoint_id`, expired or not.
+    pub fn knows(&self, endpoint_id: EndpointId) -> bool {
+        self.high_water.contains_key(&endpoint_id)
+    }
+
+    /// How many endpoints the directory has accepted a statement for, expired or not.
+    pub fn endpoints(&self) -> usize {
+        self.high_water.len()
+    }
+
+    fn insert(&mut self, statement: AddressStatement, now: u64) -> Result<PutOutcome, PutError> {
+        let endpoint_id = statement.endpoint_id;
         let mark = self
             .high_water
             .entry(endpoint_id)
@@ -633,7 +662,14 @@ impl AddressDirectory {
         }
         *mark = statement.issued_at;
         let held = self.held.entry(endpoint_id).or_default();
-        held.retain(|h| now < h.expires_at);
+        held.retain(|h| now < h.expires_at && h.issued_at >= statement.issued_at);
+        if now >= statement.expires_at {
+            // Only `restore` gets here: the mark is raised, nothing more is served.
+            if held.is_empty() {
+                self.held.remove(&endpoint_id);
+            }
+            return Ok(PutOutcome::Stored);
+        }
         match held.first().map(|h| h.issued_at) {
             Some(at) if at == statement.issued_at => {
                 if held.iter().any(|h| h.bytes == statement.bytes) {

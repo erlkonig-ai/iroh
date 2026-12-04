@@ -578,3 +578,53 @@ fn response_framing_round_trips() {
     assert_eq!(decode_response(&body[..body.len() - 1]), None);
     assert_eq!(decode_response(&[0, 0, 0xff, 0xff]), None);
 }
+
+#[test]
+fn restore_keeps_the_mark_of_an_expired_statement() {
+    let identity = ml_dsa(31);
+    let id = identity.endpoint_id();
+    let older = AddressStatement::sign(&identity, &data(1000), T0, T0 + 60 * MINUTE).expect("sign");
+    let newer =
+        AddressStatement::sign(&identity, &data(2000), T0 + MINUTE, T0 + 5 * MINUTE).expect("sign");
+    let later = T0 + 10 * MINUTE;
+
+    // A fresh directory, without the record, would take the older one.
+    let mut fresh = AddressDirectory::new();
+    assert_eq!(
+        fresh.put(id, older.as_bytes(), later),
+        Ok(PutOutcome::Stored)
+    );
+
+    let mut restored = AddressDirectory::new();
+    assert_eq!(
+        restored.restore(newer.as_bytes(), later),
+        Ok(PutOutcome::Stored)
+    );
+    assert!(restored.knows(id));
+    assert_eq!(restored.endpoints(), 1);
+    assert!(restored.get(id, later).is_empty(), "expired, so not served");
+    assert_eq!(
+        restored.put(id, older.as_bytes(), later),
+        Err(PutError::NotNewer {
+            held: T0 + MINUTE,
+            offered: T0
+        })
+    );
+
+    // A live statement restores as served.
+    let mut live = AddressDirectory::new();
+    assert_eq!(
+        live.restore(older.as_bytes(), T0 + MINUTE),
+        Ok(PutOutcome::Stored)
+    );
+    assert_eq!(live.get(id, T0 + MINUTE), &[older.clone()]);
+
+    // A tampered record is refused like any statement.
+    let mut tampered = newer.as_bytes().to_vec();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(matches!(
+        AddressDirectory::new().restore(&tampered, later),
+        Err(PutError::Statement(_))
+    ));
+}

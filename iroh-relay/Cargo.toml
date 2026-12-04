@@ -157,6 +157,11 @@ server = [
     "noq/runtime-tokio",
     "iroh-metrics/service",
     "tls-ring",
+    # The relay binary's own TLS (HTTPS and QUIC address discovery) uses aws-lc-rs,
+    # which offers the hybrid X25519MLKEM768 key exchange; ring stays for ACME.
+    "tls-aws-lc-rs",
+    # The signed-address directory served on the relay's origin.
+    "iroh-dns/address-statement",
 ]
 metrics = ["iroh-metrics/metrics"]
 test-utils = []
