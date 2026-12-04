@@ -862,16 +862,6 @@ pub enum BindError {
     },
     #[error("Missing or incompatible rustls crypto provider configured")]
     InvalidCryptoProvider,
-    /// Relay transports are refused in this fork.
-    ///
-    /// The relay protocol authenticates and routes endpoints by their raw Ed25519
-    /// key, while endpoint ids here are key handles. Bind with
-    /// [`RelayMode::Disabled`](crate::RelayMode::Disabled) until the relay protocol
-    /// carries handles.
-    #[error(
-        "relay transports are not supported: relays name endpoints by raw Ed25519 key, but endpoint ids are key handles"
-    )]
-    RelayUnsupported,
     #[error("Error constructing TLS configuration")]
     TlsConfigError {
         #[error(from)]
@@ -932,11 +922,11 @@ impl EndpointInner {
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
 
-        // The relay handshake signs with an Ed25519 key; other identities get no relay
-        // configuration (and relay transports are refused at bind anyway).
-        let relay_actor_config = identity.as_ed25519().map(|secret_key| RelayActorConfig {
+        // The relay handshake presents the typed key and registers this endpoint
+        // under its handle, so every identity scheme can use a relay.
+        let relay_actor_config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
-            secret_key: secret_key.clone(),
+            identity: identity.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
             proxy_url: proxy_url.clone(),
@@ -944,7 +934,7 @@ impl EndpointInner {
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
             relay_map: relay_map.clone(),
-        });
+        };
 
         let shutdown_state = ShutdownState::default();
         let shutdown_token = shutdown_state.at_endpoint_closed.child_token();

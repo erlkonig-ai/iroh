@@ -38,7 +38,7 @@ use std::{
 };
 
 use backon::{Backoff, BackoffBuilder, ExponentialBuilder};
-use iroh_base::{EndpointId, RelayUrl, SecretKey};
+use iroh_base::{EndpointId, Identity, RelayUrl};
 use iroh_relay::{
     self as relay, PingTracker, RelayMap,
     client::{Client, ConnectError, RecvError, SendError},
@@ -201,7 +201,7 @@ struct ActiveRelayActorOptions {
 /// Configuration needed to create a connection to a relay server.
 #[derive(Debug, Clone)]
 struct RelayConnectionOptions {
-    secret_key: SecretKey,
+    identity: Identity,
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
     proxy_url: Option<Url>,
@@ -290,7 +290,7 @@ impl ActiveRelayActor {
         opts: RelayConnectionOptions,
     ) -> relay::client::ClientBuilder {
         let RelayConnectionOptions {
-            secret_key,
+            identity,
             #[cfg(not(wasm_browser))]
             dns_resolver,
             proxy_url,
@@ -301,7 +301,7 @@ impl ActiveRelayActor {
 
         let mut builder = relay::client::ClientBuilder::new(
             url,
-            secret_key,
+            identity,
             #[cfg(not(wasm_browser))]
             dns_resolver,
         )
@@ -867,7 +867,7 @@ pub(super) struct RelayActor {
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
     pub my_relay: HomeRelayWatch,
-    pub secret_key: SecretKey,
+    pub identity: Identity,
     #[cfg(not(wasm_browser))]
     pub dns_resolver: DnsResolver,
     /// Proxy
@@ -1239,7 +1239,7 @@ impl RelayActor {
             .get(&url)
             .and_then(|cfg| cfg.auth_token.clone());
         let connection_opts = RelayConnectionOptions {
-            secret_key: self.config.secret_key.clone(),
+            identity: self.config.identity.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: self.config.dns_resolver.clone(),
             proxy_url: self.config.proxy_url.clone(),
@@ -1429,7 +1429,7 @@ mod tests {
             relay_datagrams_send,
             relay_datagrams_recv,
             connection_opts: RelayConnectionOptions {
-                secret_key,
+                identity: secret_key.into(),
                 dns_resolver: DnsResolver::new(),
                 proxy_url: None,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),

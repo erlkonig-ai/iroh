@@ -190,7 +190,7 @@ impl Transports {
     /// Binds the  transports.
     pub(crate) fn bind(
         configs: &[TransportConfig],
-        relay_actor_config: Option<RelayActorConfig>,
+        relay_actor_config: RelayActorConfig,
         metrics: &EndpointMetrics,
         shutdown_token: CancellationToken,
     ) -> io::Result<Self> {
@@ -228,16 +228,8 @@ impl Transports {
         let relay = configs
             .iter()
             .filter(|t| matches!(t, TransportConfig::Relay { .. }))
-            .map(|_c| {
-                let config = relay_actor_config.clone().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "relay transports need an Ed25519 identity",
-                    )
-                })?;
-                Ok(RelayTransport::new(config, shutdown_token.child_token()))
-            })
-            .collect::<io::Result<_>>()?;
+            .map(|_c| RelayTransport::new(relay_actor_config.clone(), shutdown_token.child_token()))
+            .collect();
 
         let mut custom = Vec::new();
         for config in configs.iter().filter_map(|t| {

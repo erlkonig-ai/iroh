@@ -224,13 +224,6 @@ impl Builder {
 
     /// Binds the endpoint.
     pub async fn bind(self) -> Result<Endpoint, BindError> {
-        if self
-            .transports
-            .iter()
-            .any(|t| matches!(t, TransportConfig::Relay { .. }))
-        {
-            return Err(e!(BindError::RelayUnsupported));
-        }
         let identity = self
             .identity
             .unwrap_or_else(|| Identity::from(SecretKey::generate()));
