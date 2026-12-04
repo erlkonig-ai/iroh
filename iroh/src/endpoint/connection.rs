@@ -361,10 +361,12 @@ fn conn_from_noq_conn(
 
 fn static_info_from_conn(conn: &noq::Connection) -> Result<StaticInfo, AuthenticationError> {
     let (endpoint_id, scheme) = remote_identity_from_noq_conn(conn)?;
+    let public_key_blob = remote_key_blob_from_noq_conn(conn)?;
     let alpn = alpn_from_noq_conn(conn).ok_or_else(|| e!(AuthenticationError::NoAlpn))?;
     Ok(StaticInfo {
         endpoint_id,
         scheme,
+        public_key_blob,
         alpn,
     })
 }
@@ -379,6 +381,23 @@ fn static_info_from_conn(conn: &noq::Connection) -> Result<StaticInfo, Authentic
 /// [`PublicKey`]: iroh_base::PublicKey
 fn remote_id_from_noq_conn(conn: &noq::Connection) -> Result<EndpointId, RemoteEndpointIdError> {
     remote_identity_from_noq_conn(conn).map(|(id, _)| id)
+}
+
+/// The typed public-key blob the remote presented in the TLS handshake, whose
+/// handle is its endpoint id.
+fn remote_key_blob_from_noq_conn(
+    conn: &noq::Connection,
+) -> Result<Arc<[u8]>, RemoteEndpointIdError> {
+    let certs = conn
+        .peer_identity()
+        .and_then(|data| data.downcast::<Vec<rustls::pki_types::CertificateDer>>().ok())
+        .ok_or_else(RemoteEndpointIdError::new)?;
+    match certs.as_slice() {
+        [cert] => crate::tls::presented_key_blob(cert)
+            .map(Arc::from)
+            .ok_or_else(RemoteEndpointIdError::new),
+        _ => Err(RemoteEndpointIdError::new()),
+    }
 }
 
 /// The remote's endpoint id and identity scheme, from the typed raw public key it
@@ -757,6 +776,7 @@ pub struct HandshakeCompletedData {
 struct StaticInfo {
     endpoint_id: EndpointId,
     scheme: IdentityScheme,
+    public_key_blob: Arc<[u8]>,
     alpn: Vec<u8>,
 }
 
@@ -1140,6 +1160,13 @@ impl Connection<HandshakeCompleted> {
     /// the scheme; this names it.
     pub fn remote_scheme(&self) -> IdentityScheme {
         self.data.info.scheme
+    }
+
+    /// The typed public-key blob the remote authenticated with: its scheme id
+    /// followed by the canonical key. [`Self::remote_id`] is this blob's handle,
+    /// and the handshake proved possession of its secret key.
+    pub fn remote_public_key_blob(&self) -> &[u8] {
+        &self.data.info.public_key_blob
     }
 
     /// Returns the currently open network paths for this connection.

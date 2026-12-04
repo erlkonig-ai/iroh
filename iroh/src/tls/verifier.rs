@@ -67,6 +67,15 @@ pub(crate) fn presented_identity(spki_der: &[u8]) -> Option<(EndpointId, Identit
     Some((scheme.endpoint_id(key).ok()?, scheme))
 }
 
+/// The typed public-key blob a presented raw public key carries: the scheme id
+/// followed by the canonical key. Its handle is [`presented_identity`]'s id.
+pub(crate) fn presented_key_blob(spki_der: &[u8]) -> Option<Vec<u8>> {
+    let (scheme, key) = typed_key(spki_der)?;
+    let mut blob = scheme.scheme_id().to_vec();
+    blob.extend_from_slice(key);
+    Some(blob)
+}
+
 /// Implementation of the `rustls` certificate verification traits
 ///
 /// Only TLS 1.3 is supported. TLS 1.2 should be disabled in the configuration of `rustls`.
@@ -376,6 +385,26 @@ mod tests {
             IdentityScheme::MlDsa44,
             key.public_key_bytes()
         ));
+    }
+
+    #[test]
+    fn the_presented_key_blob_is_the_identity_blob() {
+        use crate::identity::Identity;
+        for identity in [
+            Identity::from(SecretKey::from_bytes(&[7; 32])),
+            Identity::from(ml(9)),
+        ] {
+            let cert = spki(identity.scheme(), &identity.public_key_bytes());
+            assert_eq!(
+                presented_key_blob(cert.as_ref()),
+                Some(identity.public_key_blob())
+            );
+            assert_eq!(
+                presented_identity(cert.as_ref()),
+                Some((identity.endpoint_id(), identity.scheme()))
+            );
+        }
+        assert_eq!(presented_key_blob(&[0x30, 0x03, 0x02, 0x01, 0x00]), None);
     }
 
     #[test]
