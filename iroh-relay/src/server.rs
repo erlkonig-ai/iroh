@@ -877,7 +877,7 @@ impl Server {
                                     async move {
                                         while let Some(event) = state.next().await {
                                             match event {
-                                                Ok(ok) => debug!("acme event: {ok:?}"),
+                                                Ok(ok) => info!("acme event: {ok:?}"),
                                                 Err(err) => error!("error: {err:?}"),
                                             }
                                         }
