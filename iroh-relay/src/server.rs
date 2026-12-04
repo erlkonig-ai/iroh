@@ -1641,3 +1641,357 @@ mod tests {
         Ok(())
     }
 }
+
+/// The signed-address directory served on the relay's origin, and the per-endpoint
+/// connection cap.
+#[cfg(test)]
+mod directory_route_tests {
+    use std::{
+        net::Ipv4Addr,
+        num::NonZeroUsize,
+        path::PathBuf,
+        sync::Arc,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    use http::StatusCode;
+    use iroh_base::{EndpointId, Identity, MlDsa44SecretKey, RelayUrl, SecretKey, TransportAddr};
+    use iroh_dns::{
+        address_statement::{AddressStatement, MAX_STATEMENT_BYTES, decode_response},
+        endpoint_info::EndpointData,
+    };
+
+    use super::{DirectoryConfig, RelayConfig, Server, ServerConfig};
+    use crate::{
+        client::{ClientBuilder, ConnectError},
+        http::DIRECTORY_PATH,
+        protos::handshake,
+        tls::{CaTlsConfig, default_provider},
+    };
+
+    const MINUTE: u64 = 60 * 1_000_000;
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64
+    }
+
+    fn ml_dsa(seed: u8) -> Identity {
+        MlDsa44SecretKey::from_seed(&[seed; 32])
+            .expect("ML-DSA-44 key from seed")
+            .into()
+    }
+
+    fn data(port: u16) -> EndpointData {
+        EndpointData::from_iter([TransportAddr::Ip(
+            format!("192.0.2.7:{port}").parse().unwrap(),
+        )])
+    }
+
+    fn statement(identity: &Identity, port: u16, issued_at: u64, expires_at: u64) -> AddressStatement {
+        AddressStatement::sign(identity, &data(port), issued_at, expires_at).expect("sign")
+    }
+
+    fn state_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "iroh-relay-dir-{name}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("statements")
+    }
+
+    async fn spawn(directory: DirectoryConfig) -> Server {
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.directory = Some(directory);
+        Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await
+        .expect("spawn")
+    }
+
+    fn url(server: &Server, id: EndpointId) -> String {
+        format!("http://{}{DIRECTORY_PATH}/{id}", server.http_addr().unwrap())
+    }
+
+    async fn put(server: &Server, id: EndpointId, body: Vec<u8>) -> StatusCode {
+        reqwest::Client::new()
+            .put(url(server, id))
+            .body(body)
+            .send()
+            .await
+            .expect("put")
+            .status()
+    }
+
+    async fn get(server: &Server, id: EndpointId) -> (StatusCode, Vec<Vec<u8>>) {
+        let response = reqwest::Client::new()
+            .get(url(server, id))
+            .send()
+            .await
+            .expect("get");
+        let status = response.status();
+        let body = response.bytes().await.unwrap();
+        let statements = if status == StatusCode::OK {
+            decode_response(&body)
+                .expect("framed")
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (status, statements)
+    }
+
+    #[tokio::test]
+    async fn put_then_get_serves_the_statement_on_the_relay_origin() {
+        let server = spawn(DirectoryConfig::default()).await;
+        let identity = ml_dsa(1);
+        let id = identity.endpoint_id();
+        assert_eq!(get(&server, id).await.0, StatusCode::NOT_FOUND);
+
+        let s = statement(&identity, 1000, now(), now() + 15 * MINUTE);
+        assert_eq!(put(&server, id, s.as_bytes().to_vec()).await, StatusCode::OK);
+        let (status, held) = get(&server, id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(held, vec![s.as_bytes().to_vec()]);
+        AddressStatement::verify(&held[0], id, now()).expect("verifies for its handle");
+
+        // The relay's own routes are still there beside it.
+        let root = reqwest::get(format!("http://{}/", server.http_addr().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(root.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn forged_wrong_handle_oversized_and_malformed_puts_are_refused() {
+        let server = spawn(DirectoryConfig::default()).await;
+        let identity = ml_dsa(2);
+        let id = identity.endpoint_id();
+        let good = statement(&identity, 1000, now(), now() + 15 * MINUTE);
+
+        // Accepted unchanged, so every refusal below is the change's doing.
+        let mut forged = good.as_bytes().to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        assert_eq!(put(&server, id, forged).await, StatusCode::BAD_REQUEST);
+
+        let other = ml_dsa(3).endpoint_id();
+        assert_eq!(
+            put(&server, other, good.as_bytes().to_vec()).await,
+            StatusCode::BAD_REQUEST,
+            "a statement put under another handle"
+        );
+
+        assert_eq!(
+            put(&server, id, vec![0u8; MAX_STATEMENT_BYTES + 1]).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let bad_path = reqwest::Client::new()
+            .put(format!(
+                "http://{}{DIRECTORY_PATH}/not-a-handle",
+                server.http_addr().unwrap()
+            ))
+            .body(good.as_bytes().to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_path.status(), StatusCode::BAD_REQUEST);
+
+        assert_eq!(get(&server, id).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(get(&server, other).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(put(&server, id, good.as_bytes().to_vec()).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_older_statement_is_refused_with_conflict() {
+        let server = spawn(DirectoryConfig::default()).await;
+        let identity = ml_dsa(4);
+        let id = identity.endpoint_id();
+        let t = now();
+        let older = statement(&identity, 1000, t - 2 * MINUTE, t + 15 * MINUTE);
+        let newer = statement(&identity, 2000, t - MINUTE, t + 15 * MINUTE);
+        assert_eq!(put(&server, id, newer.as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(put(&server, id, older.as_bytes().to_vec()).await, StatusCode::CONFLICT);
+        assert_eq!(get(&server, id).await.1, vec![newer.as_bytes().to_vec()]);
+    }
+
+    /// Statements and high-water marks survive a restart: a live statement is served
+    /// again, and an older statement is still refused after the newer one expired,
+    /// which only the persisted mark can decide.
+    #[tokio::test]
+    async fn marks_and_statements_survive_a_restart() {
+        let path = state_path("restart");
+        let config = || {
+            let mut config = DirectoryConfig::default();
+            config.state_path = Some(path.clone());
+            config
+        };
+        let t = now();
+        let a = ml_dsa(5);
+        let older = statement(&a, 1000, t - 10 * MINUTE, t + 50 * MINUTE);
+        let short = statement(&a, 2000, t - 5 * MINUTE, t + 2_000_000);
+        let b = ml_dsa(6);
+        let live = statement(&b, 3000, t, t + 15 * MINUTE);
+
+        let server = spawn(config()).await;
+        assert_eq!(put(&server, a.endpoint_id(), older.as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(put(&server, a.endpoint_id(), short.as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(put(&server, b.endpoint_id(), live.as_bytes().to_vec()).await, StatusCode::OK);
+        server.shutdown().await.unwrap();
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let server = spawn(config()).await;
+        assert_eq!(
+            get(&server, b.endpoint_id()).await.1,
+            vec![live.as_bytes().to_vec()],
+            "the live statement is served after the restart"
+        );
+        assert_eq!(get(&server, a.endpoint_id()).await.0, StatusCode::NOT_FOUND, "expired");
+        assert_eq!(
+            put(&server, a.endpoint_id(), older.as_bytes().to_vec()).await,
+            StatusCode::CONFLICT,
+            "the expired statement's mark still refuses an older one"
+        );
+        server.shutdown().await.unwrap();
+
+        // A third start reads the compacted file the second one wrote.
+        let server = spawn(config()).await;
+        assert_eq!(get(&server, b.endpoint_id()).await.1, vec![live.as_bytes().to_vec()]);
+        assert_eq!(
+            put(&server, a.endpoint_id(), older.as_bytes().to_vec()).await,
+            StatusCode::CONFLICT
+        );
+    }
+
+    /// Only statements the key holder newly signed draw on its bucket, so nobody else
+    /// can exhaust it; past the burst the holder gets 429.
+    #[tokio::test]
+    async fn puts_are_rate_limited_per_handle_and_only_by_the_holder() {
+        let mut config = DirectoryConfig::default();
+        config.put_burst = 2;
+        config.put_refill = Duration::from_secs(3600);
+        let server = spawn(config).await;
+        let identity = ml_dsa(7);
+        let id = identity.endpoint_id();
+        let t = now();
+        let s = |i: u64| statement(&identity, 1000 + i as u16, t - 10 * MINUTE + i, t + 15 * MINUTE);
+
+        let mut forged = s(0).as_bytes().to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        for _ in 0..5 {
+            assert_eq!(put(&server, id, forged.clone()).await, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(put(&server, id, s(1).as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(put(&server, id, s(2).as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(
+            put(&server, id, s(3).as_bytes().to_vec()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(get(&server, id).await.1, vec![s(2).as_bytes().to_vec()]);
+
+        // Another handle has its own bucket.
+        let other = ml_dsa(8);
+        let o = statement(&other, 1000, t, t + 15 * MINUTE);
+        assert_eq!(put(&server, other.endpoint_id(), o.as_bytes().to_vec()).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_number_of_endpoints_held_is_capped() {
+        let mut config = DirectoryConfig::default();
+        config.max_endpoints = 1;
+        let server = spawn(config).await;
+        let t = now();
+        let a = ml_dsa(9);
+        let b = ml_dsa(10);
+        let sa = statement(&a, 1000, t, t + 15 * MINUTE);
+        let sb = statement(&b, 1000, t, t + 15 * MINUTE);
+        assert_eq!(put(&server, a.endpoint_id(), sa.as_bytes().to_vec()).await, StatusCode::OK);
+        assert_eq!(
+            put(&server, b.endpoint_id(), sb.as_bytes().to_vec()).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let sa2 = statement(&a, 2000, t + 1, t + 15 * MINUTE);
+        assert_eq!(
+            put(&server, a.endpoint_id(), sa2.as_bytes().to_vec()).await,
+            StatusCode::OK,
+            "an endpoint already held may still update"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_directory_the_route_is_absent() {
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.directory = None;
+        let server = Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await
+        .unwrap();
+        let id = ml_dsa(11).endpoint_id();
+        assert_eq!(get(&server, id).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(put(&server, id, vec![1, 2, 3]).await, StatusCode::NOT_FOUND);
+    }
+
+    /// One key handle may hold at most `connections_per_endpoint` relay connections.
+    #[tokio::test]
+    async fn relay_connections_are_capped_per_endpoint() {
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.limits.connections_per_endpoint = Some(NonZeroUsize::new(1).unwrap());
+        let server = Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await
+        .unwrap();
+        let relay_url: RelayUrl = format!("http://{}", server.http_addr().unwrap())
+            .parse()
+            .unwrap();
+        let tls = CaTlsConfig::default().client_config(default_provider()).unwrap();
+        let key = SecretKey::from_bytes(&[12; 32]);
+        let connect = |key: SecretKey| {
+            ClientBuilder::new(relay_url.clone(), key, iroh_dns::dns::DnsResolver::new())
+                .tls_client_config(tls.clone())
+                .connect()
+        };
+
+        let first = connect(key.clone()).await.expect("first connection");
+        let second = connect(key.clone()).await;
+        assert!(
+            matches!(
+                second,
+                Err(ConnectError::Handshake {
+                    source: handshake::Error::ServerDeniedAuth { .. },
+                    ..
+                })
+            ),
+            "a second connection for the same handle is refused"
+        );
+        let other = connect(SecretKey::from_bytes(&[13; 32])).await;
+        assert!(other.is_ok(), "another handle is not affected");
+
+        drop(first);
+        let mut admitted = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if connect(key.clone()).await.is_ok() {
+                admitted = true;
+                break;
+            }
+        }
+        assert!(admitted, "the slot is free again once the first connection ends");
+    }
+}

@@ -123,6 +123,10 @@ serde_json = "1"
 n0-tracing-test = "0.3"
 # Used by the embedding integration tests.
 axum = { version = "0.8", features = ["ws"] }
+# The hybrid post-quantum client in the relay's TLS tests, and signed address
+# statements in its directory tests.
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs"] }
+iroh-dns = { path = "../iroh-dns", features = ["address-statement"] }
 
 [build-dependencies]
 cfg_aliases = "0.2.2"

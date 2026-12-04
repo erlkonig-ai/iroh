@@ -940,6 +940,135 @@ mod tests {
         Ok(())
     }
 
+    /// A self-signed certificate for `localhost`, written as PEM to a fresh directory.
+    fn write_localhost_cert(name: &str) -> (PathBuf, CertificateDer<'static>) {
+        let dir = std::env::temp_dir().join(format!(
+            "iroh-relay-{name}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        std::fs::write(dir.join("default.crt"), cert.cert.pem()).unwrap();
+        std::fs::write(dir.join("default.key"), cert.signing_key.serialize_pem()).unwrap();
+        (dir, cert.cert.der().clone())
+    }
+
+    fn manual_tls_config(dir: &Path) -> String {
+        format!(
+            r#"
+            http_bind_addr = "127.0.0.1:0"
+            enable_metrics = false
+            [tls]
+            https_bind_addr = "127.0.0.1:0"
+            cert_mode = "Manual"
+            cert_dir = "{}"
+            "#,
+            dir.display()
+        )
+    }
+
+    /// The server's own TLS offers the hybrid post-quantum group first, then X25519.
+    #[tokio::test]
+    async fn test_cert_config_offers_hybrid_key_exchange() -> Result {
+        let (dir, _) = write_localhost_cert("kx-groups");
+        let config = Config::from_str(&manual_tls_config(&dir))?;
+        let relay::CertConfig::Manual { server_config } =
+            load_cert_config(config.tls.as_ref().unwrap()).await?
+        else {
+            panic!("manual cert mode");
+        };
+        let groups: Vec<_> = server_config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519
+            ]
+        );
+        Ok(())
+    }
+
+    /// A client offering X25519MLKEM768 negotiates it with the running relay's HTTPS.
+    #[tokio::test]
+    async fn test_https_negotiates_hybrid_key_exchange() -> Result {
+        let (dir, cert) = write_localhost_cert("handshake");
+        let config = Config::from_str(&manual_tls_config(&dir))?;
+        let server = relay::Server::spawn(build_relay_config(config).await?).await?;
+        let addr = server.https_addr().expect("https served");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+        ];
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .expect("tls handshake");
+        let group = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+        assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_directory_config() -> Result {
+        let config = Config::from_str("")?;
+        let relay_config = build_relay_config(config).await?;
+        assert!(relay_config.relay.unwrap().directory.is_none(), "off unless configured");
+
+        let config = Config::from_str(
+            r#"
+            [directory]
+            state_path = "/var/lib/iroh-relay/statements"
+            max_endpoints = 5000
+            put_burst = 3
+            put_refill_secs = 120
+            "#,
+        )?;
+        let relay_config = build_relay_config(config).await?;
+        let directory = relay_config.relay.unwrap().directory.expect("directory");
+        assert_eq!(
+            directory.state_path.as_deref(),
+            Some(Path::new("/var/lib/iroh-relay/statements"))
+        );
+        assert_eq!(directory.max_endpoints, 5000);
+        assert_eq!(directory.put_burst, 3);
+        assert_eq!(directory.put_refill, std::time::Duration::from_secs(120));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_connections_per_endpoint_config() -> Result {
+        let config = Config::from_str(
+            "
+            [limits]
+            connections_per_endpoint = 4
+        ",
+        )?;
+        let relay_config = build_relay_config(config).await?;
+        let relay = relay_config.relay.unwrap();
+        assert_eq!(
+            relay.limits.connections_per_endpoint,
+            Some(std::num::NonZeroUsize::new(4).unwrap())
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_enable_relay_config() -> Result {
         let config = "
