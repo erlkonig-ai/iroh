@@ -18,15 +18,27 @@ use webpki_types::SubjectPublicKeyInfoDer;
 pub(super) const PROTOCOL_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 const ED25519_DALEK: Ed25519Dalek = Ed25519Dalek;
+const ML_DSA_44_AWS_LC: MlDsa44AwsLc = MlDsa44AwsLc;
 const SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: &[&ED25519_DALEK],
-    mapping: &[(SignatureScheme::ED25519, &[&ED25519_DALEK])],
+    all: &[&ED25519_DALEK, &ML_DSA_44_AWS_LC],
+    mapping: &[
+        (SignatureScheme::ED25519, &[&ED25519_DALEK]),
+        (SignatureScheme::ML_DSA_44, &[&ML_DSA_44_AWS_LC]),
+    ],
 };
 
 fn alg_id(scheme: IdentityScheme) -> webpki_types::AlgorithmIdentifier {
     match scheme {
         IdentityScheme::MlDsa44 => webpki_types::alg_id::ML_DSA_44,
         _ => webpki_types::alg_id::ED25519,
+    }
+}
+
+/// The TLS signature scheme an identity of `scheme` signs CertificateVerify with.
+pub(super) fn tls_scheme(scheme: IdentityScheme) -> SignatureScheme {
+    match scheme {
+        IdentityScheme::MlDsa44 => SignatureScheme::ML_DSA_44,
+        _ => SignatureScheme::ED25519,
     }
 }
 
@@ -239,5 +251,167 @@ impl webpki_types::SignatureVerificationAlgorithm for Ed25519Dalek {
 
     fn fips(&self) -> bool {
         false
+    }
+}
+
+/// ML-DSA-44 (FIPS 204, pure, empty context) through aws-lc-rs.
+#[derive(Debug)]
+struct MlDsa44AwsLc;
+
+impl webpki_types::SignatureVerificationAlgorithm for MlDsa44AwsLc {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), webpki_types::InvalidSignature> {
+        use aws_lc_rs::signature::VerificationAlgorithm;
+        aws_lc_rs::signature::ML_DSA_44
+            .verify_sig(public_key, message, signature)
+            .map_err(|_| webpki_types::InvalidSignature)
+    }
+
+    fn public_key_alg_id(&self) -> webpki_types::AlgorithmIdentifier {
+        webpki_types::alg_id::ML_DSA_44
+    }
+
+    fn signature_alg_id(&self) -> webpki_types::AlgorithmIdentifier {
+        webpki_types::alg_id::ML_DSA_44
+    }
+
+    fn fips(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh_base::SecretKey;
+    use rustls::pki_types::{ServerName, UnixTime};
+    use webpki_types::SignatureVerificationAlgorithm;
+
+    use super::*;
+    use crate::identity::MlDsa44SecretKey;
+
+    /// The client-side check alone, as if the server answered whatever we dialed.
+    fn server_check(dialed: EndpointId, scheme: IdentityScheme, key: &[u8]) -> bool {
+        let cert = Certificate::from(spki(scheme, key).to_vec());
+        let name = super::super::name::encode(dialed);
+        let name = ServerName::try_from(name.as_str()).unwrap();
+        ServerCertificateVerifier
+            .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+            .is_ok()
+    }
+
+    fn ml(seed: u8) -> MlDsa44SecretKey {
+        MlDsa44SecretKey::from_seed(&[seed; 32]).unwrap()
+    }
+
+    #[test]
+    fn the_handle_of_the_presented_key_is_accepted() {
+        let ed = SecretKey::from_bytes(&[7; 32]);
+        assert!(server_check(
+            ed.endpoint_id(),
+            IdentityScheme::Ed25519,
+            ed.public().as_bytes()
+        ));
+        let ml = ml(9);
+        assert!(server_check(
+            ml.endpoint_id(),
+            IdentityScheme::MlDsa44,
+            ml.public_key_bytes()
+        ));
+    }
+
+    #[test]
+    fn a_raw_ed25519_key_is_not_its_own_id() {
+        let ed = SecretKey::from_bytes(&[7; 32]);
+        let raw = EndpointId::from_raw(*ed.public().as_bytes());
+        assert!(!server_check(
+            raw,
+            IdentityScheme::Ed25519,
+            ed.public().as_bytes()
+        ));
+    }
+
+    #[test]
+    fn another_key_under_a_handle_is_refused() {
+        let claimed = ml(9).endpoint_id();
+        let other_ml = ml(11);
+        let other_ed = SecretKey::from_bytes(&[12; 32]);
+        assert!(!server_check(
+            claimed,
+            IdentityScheme::MlDsa44,
+            other_ml.public_key_bytes()
+        ));
+        assert!(!server_check(
+            claimed,
+            IdentityScheme::Ed25519,
+            other_ed.public().as_bytes()
+        ));
+        // The same ML-DSA-44 key bytes cannot be re-presented as another scheme.
+        assert!(typed_key(&spki(IdentityScheme::Ed25519, &[0; 1312])).is_none());
+    }
+
+    /// Handle bytes that happen to be a valid Ed25519 point do not authenticate a
+    /// server presenting that point as an Ed25519 key: the verifier hashes the
+    /// presented key; it never reads the dialed bytes as one.
+    #[test]
+    fn a_point_shaped_handle_does_not_authenticate_as_the_point() {
+        let (key, handle) = (0u8..=255)
+            .map(ml)
+            .map(|k| {
+                let h = k.endpoint_id();
+                (k, h)
+            })
+            .find(|(_, h)| h.as_public_key().is_ok())
+            .expect("about half of all handles are points");
+        assert!(!server_check(
+            handle,
+            IdentityScheme::Ed25519,
+            handle.as_bytes()
+        ));
+        assert!(server_check(
+            handle,
+            IdentityScheme::MlDsa44,
+            key.public_key_bytes()
+        ));
+    }
+
+    #[test]
+    fn the_client_verifier_refuses_keys_it_cannot_name() {
+        let ok =
+            Certificate::from(spki(IdentityScheme::MlDsa44, ml(9).public_key_bytes()).to_vec());
+        assert!(
+            ClientCertificateVerifier
+                .verify_client_cert(&ok, &[], UnixTime::now())
+                .is_ok()
+        );
+        let untyped = Certificate::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+        assert!(
+            ClientCertificateVerifier
+                .verify_client_cert(&untyped, &[], UnixTime::now())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ml_dsa_44_signatures_verify_and_tampering_fails() {
+        let key = ml(9);
+        let sig = key.sign(b"certificate verify").unwrap();
+        assert_eq!(sig.len(), 2420);
+        let alg = MlDsa44AwsLc;
+        assert!(
+            alg.verify_signature(key.public_key_bytes(), b"certificate verify", &sig)
+                .is_ok()
+        );
+        assert!(
+            alg.verify_signature(key.public_key_bytes(), b"certificate verifz", &sig)
+                .is_err()
+        );
+        assert!(
+            alg.verify_signature(ml(10).public_key_bytes(), b"certificate verify", &sig)
+                .is_err()
+        );
     }
 }

@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
-use iroh_base::SecretKey;
 use noq::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use tracing::warn;
 
 use self::resolver::ResolveRawPublicKeyCert;
+use crate::identity::Identity;
 
 pub(crate) mod misc;
 pub(crate) mod name;
@@ -45,7 +45,7 @@ pub(crate) const DEFAULT_MAX_TLS_TICKETS: usize = 8 * 32;
 /// This makes sure that's the case.
 #[derive(Debug)]
 pub(crate) struct TlsConfig {
-    pub(crate) secret_key: SecretKey,
+    pub(crate) identity: Identity,
     cert_resolver: Arc<ResolveRawPublicKeyCert>,
     server_verifier: Arc<verifier::ServerCertificateVerifier>,
     client_verifier: Arc<verifier::ClientCertificateVerifier>,
@@ -55,19 +55,19 @@ pub(crate) struct TlsConfig {
 
 impl TlsConfig {
     pub(crate) fn new(
-        secret_key: SecretKey,
+        identity: Identity,
         max_tls_tickets: usize,
         crypto_provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> Self {
         Self {
-            cert_resolver: Arc::new(ResolveRawPublicKeyCert::new(&secret_key)),
+            cert_resolver: Arc::new(ResolveRawPublicKeyCert::new(&identity)),
             server_verifier: Arc::new(verifier::ServerCertificateVerifier),
             client_verifier: Arc::new(verifier::ClientCertificateVerifier),
             session_store: Arc::new(rustls::client::ClientSessionMemoryCache::new(
                 max_tls_tickets,
             )),
             crypto_provider,
-            secret_key,
+            identity,
         }
     }
 

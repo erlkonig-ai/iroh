@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
-use iroh_base::{EndpointId, SecretKey};
+use iroh_base::{EndpointId, IdentityScheme};
 use webpki_types::CertificateDer;
+
+use crate::identity::Identity;
 
 #[derive(Debug)]
 pub(super) struct ResolveRawPublicKeyCert {
@@ -11,8 +13,8 @@ pub(super) struct ResolveRawPublicKeyCert {
 }
 
 impl ResolveRawPublicKeyCert {
-    pub(super) fn new(secret_key: &SecretKey) -> Self {
-        let client_private_key = Arc::new(IrohSecretKey::from(secret_key.clone()));
+    pub(super) fn new(identity: &Identity) -> Self {
+        let client_private_key = Arc::new(IrohSigningKey::from(identity.clone()));
         let client_public_key = client_private_key.spki_public_key();
         let client_public_key_as_cert = CertificateDer::from(client_public_key.to_vec());
 
@@ -23,7 +25,7 @@ impl ResolveRawPublicKeyCert {
 
         Self {
             key,
-            endpoint_id: secret_key.endpoint_id(),
+            endpoint_id: identity.endpoint_id(),
         }
     }
 }
@@ -68,25 +70,27 @@ impl rustls::server::ResolvesServerCert for ResolveRawPublicKeyCert {
 }
 
 #[derive(Debug, Clone, derive_more::From)]
-struct IrohSecretKey {
+struct IrohSigningKey {
     #[from]
-    key: SecretKey,
+    identity: Identity,
 }
 
-impl IrohSecretKey {
+impl IrohSigningKey {
     fn spki_public_key(&self) -> webpki_types::SubjectPublicKeyInfoDer<'static> {
-        rustls::sign::public_key_to_spki(
-            &webpki_types::alg_id::ED25519,
-            self.key.public().as_bytes(),
-        )
+        super::verifier::spki(self.identity.scheme(), &self.identity.public_key_bytes())
+    }
+
+    fn tls_scheme(&self) -> rustls::SignatureScheme {
+        super::verifier::tls_scheme(self.identity.scheme())
     }
 }
-impl rustls::sign::SigningKey for IrohSecretKey {
+
+impl rustls::sign::SigningKey for IrohSigningKey {
     fn choose_scheme(
         &self,
         offered: &[rustls::SignatureScheme],
     ) -> Option<Box<dyn rustls::sign::Signer>> {
-        if offered.contains(&rustls::SignatureScheme::ED25519) {
+        if offered.contains(&self.tls_scheme()) {
             Some(Box::new(self.clone()))
         } else {
             None
@@ -94,7 +98,12 @@ impl rustls::sign::SigningKey for IrohSecretKey {
     }
 
     fn algorithm(&self) -> rustls::SignatureAlgorithm {
-        rustls::SignatureAlgorithm::ED25519
+        match self.identity.scheme() {
+            IdentityScheme::Ed25519 => rustls::SignatureAlgorithm::ED25519,
+            // rustls has no SignatureAlgorithm for ML-DSA; its own ML-DSA keys report
+            // Unknown(0) too. Only TLS 1.3 is enabled, which selects by scheme.
+            _ => rustls::SignatureAlgorithm::Unknown(0),
+        }
     }
 
     fn public_key(&self) -> Option<webpki_types::SubjectPublicKeyInfoDer<'_>> {
@@ -102,12 +111,17 @@ impl rustls::sign::SigningKey for IrohSecretKey {
     }
 }
 
-impl rustls::sign::Signer for IrohSecretKey {
+impl rustls::sign::Signer for IrohSigningKey {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
-        Ok(self.key.sign(message).to_bytes().to_vec())
+        match &self.identity {
+            Identity::Ed25519(key) => Ok(key.sign(message).to_bytes().to_vec()),
+            Identity::MlDsa44(key) => key
+                .sign(message)
+                .map_err(|err| rustls::Error::General(err.to_string())),
+        }
     }
 
     fn scheme(&self) -> rustls::SignatureScheme {
-        rustls::SignatureScheme::ED25519
+        self.tls_scheme()
     }
 }

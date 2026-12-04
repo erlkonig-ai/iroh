@@ -45,6 +45,8 @@ noq = { version = "1.1.0", default-features = false, features = ["rustls"] }
 noq-proto = { version = "1.1.0", default-features = false }
 noq-udp = { version = "1.1.0", default-features = false }
 rand = "0.10"
+# ML-DSA-44 identities (FIPS 204) sign and verify through aws-lc-rs, as triblespace-core does.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rustc-hash = "2"
 rustls = { version = "0.23.33", default-features = false }

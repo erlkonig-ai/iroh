@@ -265,6 +265,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(iroh_docsrs, feature(doc_cfg))]
 
+mod identity;
 mod socket;
 pub mod tls;
 
@@ -280,6 +281,7 @@ mod net_report;
 pub mod protocol;
 
 pub use endpoint::{Endpoint, RelayMode};
+pub use identity::{Identity, MlDsa44KeyError, MlDsa44SecretKey};
 pub use iroh_base::{
     EndpointAddr, EndpointId, IdentityScheme, KeyParsingError, PublicKey, RelayUrl,
     RelayUrlParseError, SecretKey, Signature, SignatureError, TransportAddr,

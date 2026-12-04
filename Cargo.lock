@@ -2216,6 +2216,7 @@ name = "iroh"
 version = "1.0.3"
 dependencies = [
  "assert_matches",
+ "aws-lc-rs",
  "axum",
  "backon",
  "blake3",

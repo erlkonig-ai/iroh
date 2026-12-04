@@ -25,7 +25,7 @@ use std::{
     },
 };
 
-use iroh_base::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
+use iroh_base::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use iroh_relay::{RelayConfig, RelayMap};
 use mapped_addrs::MultipathMappedAddr;
 use n0_error::{AnyError, anyerr, bail, e, stack_error};
@@ -163,8 +163,8 @@ pub(crate) struct Options {
     /// The configuration for the different transports.
     pub(crate) transports: Vec<TransportConfig>,
 
-    /// Secret key for this endpoint.
-    pub(crate) secret_key: SecretKey,
+    /// The identity this endpoint authenticates with.
+    pub(crate) identity: crate::identity::Identity,
 
     /// Optional user-defined Address Lookup data.
     pub(crate) address_lookup_user_data: Option<UserData>,
@@ -888,7 +888,7 @@ impl EndpointInner {
         let span = tracing::Span::current();
 
         let Options {
-            secret_key,
+            identity,
             transports: transport_configs,
             address_lookup_user_data,
             #[cfg(not(wasm_browser))]
@@ -932,7 +932,9 @@ impl EndpointInner {
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
 
-        let relay_actor_config = RelayActorConfig {
+        // The relay handshake signs with an Ed25519 key; other identities get no relay
+        // configuration (and relay transports are refused at bind anyway).
+        let relay_actor_config = identity.as_ed25519().map(|secret_key| RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
@@ -942,7 +944,7 @@ impl EndpointInner {
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
             relay_map: relay_map.clone(),
-        };
+        });
 
         let shutdown_state = ShutdownState::default();
         let shutdown_token = shutdown_state.at_endpoint_closed.child_token();
@@ -1032,7 +1034,7 @@ impl EndpointInner {
         let local_addrs_watch = transports.local_addrs_watch();
         let transports_network_change = transports.create_network_change_sender();
 
-        let runtime = Arc::new(Runtime::new(secret_key.endpoint_id()));
+        let runtime = Arc::new(Runtime::new(identity.endpoint_id()));
 
         let endpoint = noq::Endpoint::new_with_abstract_socket(
             endpoint_config,
@@ -2160,7 +2162,7 @@ mod tests {
         let crypto_provider = default_provider();
         let secret_key = SecretKey::from_bytes(&rng.random());
         let tls_config = tls::TlsConfig::new(
-            secret_key.clone(),
+            secret_key.clone().into(),
             DEFAULT_MAX_TLS_TICKETS,
             crypto_provider.clone(),
         );
@@ -2178,7 +2180,7 @@ mod tests {
                 TransportConfig::default_ipv4(),
                 TransportConfig::default_ipv6(),
             ],
-            secret_key,
+            identity: secret_key.into(),
             proxy_url: None,
             dns_resolver: DnsResolver::new(),
             server_config,
@@ -2574,7 +2576,7 @@ mod tests {
     async fn socket_ep(secret_key: SecretKey) -> Result<EndpointInner> {
         let crypto_provider = default_provider();
         let tls_config = tls::TlsConfig::new(
-            secret_key.clone(),
+            secret_key.clone().into(),
             DEFAULT_MAX_TLS_TICKETS,
             crypto_provider.clone(),
         );
@@ -2595,7 +2597,7 @@ mod tests {
                 TransportConfig::default_ipv4(),
                 TransportConfig::default_ipv6(),
             ],
-            secret_key: secret_key.clone(),
+            identity: secret_key.clone().into(),
             address_lookup_user_data: None,
             dns_resolver,
             proxy_url: None,
@@ -2654,7 +2656,7 @@ mod tests {
         transport_config: Arc<noq::TransportConfig>,
     ) -> Result<noq::Connection> {
         let mut quic_client_config = tls::TlsConfig::new(
-            ep_secret_key.clone(),
+            ep_secret_key.clone().into(),
             DEFAULT_MAX_TLS_TICKETS,
             default_provider(),
         )

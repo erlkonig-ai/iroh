@@ -71,6 +71,7 @@ use crate::{
         DynAddressLookupBuilder, UserData,
     },
     endpoint::presets::Preset,
+    identity::Identity,
     metrics::EndpointMetrics,
     socket::{
         self, EndpointInner, RemoteStateActorStoppedError, StaticConfig,
@@ -127,7 +128,7 @@ pub use crate::{net_report::NetReportConfig, portmapper::PortmapperConfig};
 /// To create the [`Endpoint`] call [`Builder::bind`].
 #[derive(Debug)]
 pub struct Builder {
-    secret_key: Option<SecretKey>,
+    identity: Option<Identity>,
     alpn_protocols: Vec<Vec<u8>>,
     transport_config: QuicTransportConfig,
     keylog: bool,
@@ -197,7 +198,7 @@ impl Builder {
         ];
 
         Self {
-            secret_key: Default::default(),
+            identity: Default::default(),
             alpn_protocols: Default::default(),
             transport_config: QuicTransportConfig::default(),
             keylog: Default::default(),
@@ -230,7 +231,9 @@ impl Builder {
         {
             return Err(e!(BindError::RelayUnsupported));
         }
-        let secret_key = self.secret_key.unwrap_or_else(SecretKey::generate);
+        let identity = self
+            .identity
+            .unwrap_or_else(|| Identity::from(SecretKey::generate()));
 
         let crypto_provider = self
             .crypto_provider
@@ -241,11 +244,11 @@ impl Builder {
                 .ok_or_else(|| e!(BindError::InvalidCryptoProvider))?,
         );
 
-        let span = info_span!("endpoint", id = %secret_key.public().fmt_short());
+        let span = info_span!("endpoint", id = %identity.endpoint_id().fmt_short());
         let _guard = span.enter();
 
         let tls_config = tls::TlsConfig::new(
-            secret_key.clone(),
+            identity.clone(),
             self.max_tls_tickets,
             crypto_provider.clone(),
         );
@@ -272,7 +275,7 @@ impl Builder {
 
         let sock_opts = socket::Options {
             transports: self.transports,
-            secret_key,
+            identity,
             address_lookup_user_data: self.address_lookup_user_data,
             proxy_url: self.proxy_url,
             #[cfg(not(wasm_browser))]
@@ -292,7 +295,7 @@ impl Builder {
             .instrument(Span::current())
             .await?;
         debug!(
-            id = %inner.static_config.tls_config.secret_key.public(),
+            id = %inner.static_config.tls_config.identity.endpoint_id(),
             iroh_version = %env!("CARGO_PKG_VERSION"),
             "iroh endpoint bound"
         );
@@ -529,7 +532,17 @@ impl Builder {
     ///
     /// [`PublicKey`]: iroh_base::PublicKey
     pub fn secret_key(mut self, secret_key: SecretKey) -> Self {
-        self.secret_key = Some(secret_key);
+        self.identity = Some(secret_key.into());
+        self
+    }
+
+    /// Sets the identity this endpoint authenticates with: an Ed25519 [`SecretKey`] or
+    /// an ML-DSA-44 [`MlDsa44SecretKey`](crate::MlDsa44SecretKey).
+    ///
+    /// The endpoint's [`EndpointId`] is the handle of the identity's public key. If not
+    /// set, a new Ed25519 secret key is generated.
+    pub fn identity(mut self, identity: impl Into<Identity>) -> Self {
+        self.identity = Some(identity.into());
         self
     }
 
@@ -1178,9 +1191,14 @@ impl Endpoint {
 
     // # Getter methods for properties of this Endpoint itself.
 
-    /// Returns the secret_key of this endpoint.
-    pub fn secret_key(&self) -> &SecretKey {
-        &self.inner.static_config.tls_config.secret_key
+    /// Returns the Ed25519 secret key of this endpoint, if its identity is Ed25519.
+    pub fn secret_key(&self) -> Option<&SecretKey> {
+        self.inner.static_config.tls_config.identity.as_ed25519()
+    }
+
+    /// Returns the identity this endpoint authenticates with.
+    pub fn identity(&self) -> &Identity {
+        &self.inner.static_config.tls_config.identity
     }
 
     /// Returns the endpoint id of this endpoint.
@@ -1188,7 +1206,7 @@ impl Endpoint {
     /// This ID is the unique addressing information of this endpoint and other peers must know
     /// it to be able to connect to this endpoint.
     pub fn id(&self) -> EndpointId {
-        self.inner.static_config.tls_config.secret_key.endpoint_id()
+        self.inner.static_config.tls_config.identity.endpoint_id()
     }
 
     /// Returns the current [`EndpointAddr`].
