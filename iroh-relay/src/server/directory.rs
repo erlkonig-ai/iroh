@@ -126,6 +126,9 @@ pub(crate) trait Journal: Write + Send + fmt::Debug {
     fn sync_data(&mut self) -> io::Result<()>;
     /// Cuts the file back to `len` bytes ([`File::set_len`]).
     fn set_len(&mut self, len: u64) -> io::Result<()>;
+    /// Syncs `dir`, the directory the file is named in, so that a rename into it is
+    /// durable.
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()>;
 }
 
 impl Journal for File {
@@ -135,6 +138,10 @@ impl Journal for File {
 
     fn set_len(&mut self, len: u64) -> io::Result<()> {
         File::set_len(self, len)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        File::open(dir)?.sync_all()
     }
 }
 
@@ -262,9 +269,13 @@ impl Directory {
             }
             let durable = compact(path, state.newest.values().flat_map(|n| n.bytes.iter()))?;
             let file = OpenOptions::new().append(true).open(path)?;
+            let mut journal = open_journal(file);
+            if let Some(dir) = parent_dir(path) {
+                journal.sync_dir(dir)?;
+            }
             state.file = Some(Writer {
                 path: path.clone(),
-                journal: Some(open_journal(file)),
+                journal: Some(journal),
                 open: open_journal,
                 durable,
                 torn: false,
@@ -515,6 +526,11 @@ impl State {
                         None
                     }
                 };
+                if let (Some(journal), Some(dir)) = (&mut writer.journal, parent_dir(&writer.path))
+                    && let Err(err) = journal.sync_dir(dir)
+                {
+                    warn!(path = %writer.path.display(), "state directory not synced after a rewrite: {err}");
+                }
                 debug!(
                     from = writer.durable,
                     to = durable,
@@ -660,13 +676,12 @@ fn compact<'a>(path: &Path, records: impl Iterator<Item = &'a Vec<u8>>) -> io::R
             return Err(err);
         }
     };
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Err(err) = File::open(parent).and_then(|d| d.sync_all())
-    {
-        // The rename happened; whichever file a crash leaves holds every live record.
-        warn!(path = %path.display(), "state directory not synced after a rewrite: {err}");
-    }
     Ok(len)
+}
+
+/// The directory `path` is named in, if it names one.
+fn parent_dir(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
 #[cfg(test)]
@@ -723,6 +738,8 @@ mod tests {
         failing_syncs: usize,
         /// Fail this many `set_len`s.
         failing_set_lens: usize,
+        /// Fail this many directory syncs.
+        failing_dir_syncs: usize,
     }
 
     /// The real state file, failing as its [`Faults`] say.
@@ -768,6 +785,15 @@ mod tests {
                 return Err(io::Error::other("injected: set_len failed"));
             }
             self.file.set_len(len)
+        }
+
+        fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+            let mut faults = self.faults.lock().unwrap();
+            if faults.failing_dir_syncs > 0 {
+                faults.failing_dir_syncs -= 1;
+                return Err(io::Error::other("injected: directory sync failed"));
+            }
+            File::open(dir)?.sync_all()
         }
     }
 
@@ -1077,5 +1103,57 @@ mod tests {
 
         let restarted = Directory::open(config(&path)).expect("reopen");
         assert_eq!(served(&restarted, &key, t + 100), vec![last]);
+    }
+
+    /// A running rewrite renames a new file into place. Until that rename is synced, a
+    /// crash may bring back the old file, so nothing appended to the new one may be
+    /// acknowledged yet.
+    #[test]
+    fn a_rewrite_whose_directory_is_not_synced_takes_no_records_until_it_is() {
+        let path = temp_path("rewrite-dir");
+        let (directory, faults) = open_faulty(config(&path));
+        // The rewrite's own sync fails, and so does the next one.
+        faults.lock().unwrap().failing_dir_syncs = 2;
+        let key = identity(9);
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let mut held = None;
+        let mut refused = None;
+        let mut before = 0;
+        for i in 0..100u64 {
+            let statement = signed(&key, 1 + i as u16, t + i, t + 15 * MINUTE);
+            let len = std::fs::metadata(&path).unwrap().len();
+            match put(&directory, &key, &statement, t + i) {
+                PutResult::Held(PutOutcome::Stored) => {
+                    held = Some(statement);
+                    before = len;
+                }
+                result => {
+                    assert!(is_storage(&result), "{result:?}");
+                    refused = Some((statement, t + i, len));
+                    break;
+                }
+            }
+        }
+        let held = held.expect("puts are held until the rewrite");
+        let (refused, at, len) = refused.expect("a put after an unsynced rewrite is refused");
+        assert!(len < before, "the file was rewritten ({before} -> {len})");
+        assert_eq!(
+            served(&directory, &key, at),
+            vec![held],
+            "not durable, not served"
+        );
+        assert_eq!(
+            put(&directory, &key, &refused, at),
+            PutResult::Held(PutOutcome::Stored),
+            "the directory syncs now, and the retry is written"
+        );
+        assert_eq!(served(&directory, &key, at), vec![refused.clone()]);
+        drop(directory);
+
+        let restarted = Directory::open(config(&path)).expect("reopen");
+        assert_eq!(served(&restarted, &key, at), vec![refused]);
     }
 }
