@@ -6,12 +6,16 @@
 #[cfg(feature = "key")]
 mod endpoint_addr;
 #[cfg(feature = "key")]
+mod identity_scheme;
+#[cfg(feature = "key")]
 mod key;
 #[cfg(feature = "relay")]
 mod relay_url;
 
 #[cfg(feature = "key")]
 pub use self::endpoint_addr::{CustomAddr, EndpointAddr, TransportAddr};
+#[cfg(feature = "key")]
+pub use self::identity_scheme::IdentityScheme;
 #[cfg(feature = "key")]
 pub use self::key::{
     EndpointId, KeyParsingError, PublicKey, SecretKey, Signature, SignatureError,
