@@ -47,6 +47,7 @@
 
 use std::{
     collections::HashMap,
+    fmt,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -99,6 +100,27 @@ impl Default for DirectoryConfig {
     }
 }
 
+/// Where the state file's appends go: the open file, or in tests a file that fails.
+pub(crate) trait Journal: Write + Send + fmt::Debug {
+    /// Syncs what was written ([`File::sync_data`]).
+    fn sync_data(&mut self) -> io::Result<()>;
+    /// Cuts the file back to `len` bytes ([`File::set_len`]).
+    fn set_len(&mut self, len: u64) -> io::Result<()>;
+}
+
+impl Journal for File {
+    fn sync_data(&mut self) -> io::Result<()> {
+        File::sync_data(self)
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        File::set_len(self, len)
+    }
+}
+
+/// Opens the state file for appending, as a [`Journal`].
+pub(crate) type OpenJournal = Arc<dyn Fn(File) -> Box<dyn Journal> + Send + Sync>;
+
 /// The directory behind the `/statements/` route.
 #[derive(Debug)]
 pub(crate) struct Directory {
@@ -113,7 +135,7 @@ struct State {
     /// compaction writes back. One normally, more on a same-`issued_at` conflict.
     newest: HashMap<EndpointId, Newest>,
     buckets: HashMap<EndpointId, Bucket>,
-    file: Option<File>,
+    file: Option<Box<dyn Journal>>,
 }
 
 #[derive(Debug)]
@@ -150,6 +172,11 @@ enum PutResult {
 impl Directory {
     /// Opens the directory, reading and compacting its state file if it has one.
     pub(crate) fn open(config: DirectoryConfig) -> io::Result<Self> {
+        Self::open_with(config, Arc::new(|file| Box::new(file)))
+    }
+
+    /// [`open`](Self::open), appending to the state file through `open_journal`.
+    pub(crate) fn open_with(config: DirectoryConfig, open_journal: OpenJournal) -> io::Result<Self> {
         let mut state = State {
             directory: AddressDirectory::new(),
             newest: HashMap::new(),
@@ -179,7 +206,7 @@ impl Directory {
                 }
             }
             compact(path, state.newest.values().flat_map(|n| n.bytes.iter()))?;
-            state.file = Some(OpenOptions::new().append(true).open(path)?);
+            state.file = Some(open_journal(OpenOptions::new().append(true).open(path)?));
             debug!(
                 path = %path.display(),
                 read,
@@ -334,7 +361,7 @@ impl Directory {
         let statement = AddressStatement::verify_signed(bytes).expect("verified by put");
         state.note_newest(&statement, bytes.to_vec());
         if let Some(file) = &mut state.file
-            && let Err(err) = append(file, bytes)
+            && let Err(err) = append(&mut **file, bytes)
         {
             return PutResult::Storage(err.to_string());
         }
@@ -389,7 +416,7 @@ fn reply(
 }
 
 /// One record: the statement's length as 4 bytes big-endian, then its bytes.
-fn append(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+fn append(file: &mut dyn Journal, bytes: &[u8]) -> io::Result<()> {
     let mut record = Vec::with_capacity(4 + bytes.len());
     record.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     record.extend_from_slice(bytes);
