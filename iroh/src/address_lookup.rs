@@ -119,6 +119,8 @@ use crate::{Endpoint, endpoint::EndpointError};
 
 #[cfg(not(wasm_browser))]
 pub mod dns;
+#[cfg(all(feature = "handle-directory", not(wasm_browser)))]
+pub mod handle_directory;
 pub mod memory;
 pub mod pkarr;
 

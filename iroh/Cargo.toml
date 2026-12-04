@@ -161,6 +161,8 @@ fast-apple-datapath = ["noq/fast-apple-datapath"]
 tls-ring = ["noq/ring", "iroh-relay/tls-ring", "iroh-dns/tls-ring"]
 # Use aws-lc-rs as the crypto backend, unless `ring` is also enabled.
 tls-aws-lc-rs = ["noq/aws-lc-rs", "iroh-relay/tls-aws-lc-rs", "iroh-dns/tls-aws-lc-rs"]
+# Look up endpoints by key handle through a directory of signed address statements.
+handle-directory = ["iroh-dns/address-statement"]
 # Unstable: Custom transport API (may change without notice)
 unstable-custom-transports = []
 # Unstable: API to access an endpoint's NetReport (may change without notice)
