@@ -58,7 +58,8 @@
 //!
 //! Endpoint ids are opaque 32-byte key handles, not Ed25519 points. A discovered
 //! name is parsed as an [`EndpointId`], not as a public key, so a handle that is
-//! not a curve point (any ML-DSA-44 handle, and most Ed25519 handles) is found.
+//! not a curve point is found. A handle is a hash, so about half of all handles,
+//! of either scheme, are not points.
 use std::{
     collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -707,8 +708,8 @@ mod tests {
             Ok(())
         }
 
-        /// A handle that is not an Ed25519 point (as every ML-DSA-44 handle is,
-        /// almost surely) is discovered under itself. Stock parses discovered
+        /// A handle that is not an Ed25519 point (about half of all handles, of
+        /// either scheme) is discovered under itself. Stock parses discovered
         /// names as public keys and drops such a name. Runs on loopback only.
         #[tokio::test]
         #[traced_test]
