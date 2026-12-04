@@ -344,14 +344,18 @@ impl ClientBuilder {
                     "impossible: CLIENT_AUTH_HEADER isn't a disallowed header value for websockets",
                 );
         }
-        let (conn, response) = builder.connect_on(stream).await.anyerr()?;
-
-        n0_error::ensure!(
-            response.status() != hyper::StatusCode::BAD_REQUEST,
-            ConnectError::HandleProtocolRefused {
-                code: response.status()
-            }
-        );
+        let upgrade = builder.connect_on(stream).await;
+        // A relay that speaks none of our subprotocols (any stock relay) answers
+        // 400, which the websocket client reports as an upgrade error.
+        if let Err(tokio_websockets::Error::Upgrade(
+            tokio_websockets::upgrade::Error::DidNotSwitchProtocols(400),
+        )) = &upgrade
+        {
+            n0_error::bail!(ConnectError::HandleProtocolRefused {
+                code: hyper::StatusCode::BAD_REQUEST
+            });
+        }
+        let (conn, response) = upgrade.anyerr()?;
         n0_error::ensure!(
             response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS,
             ConnectError::UnexpectedUpgradeStatus {
