@@ -10,7 +10,7 @@ use std::{
 };
 
 use conn::Conn;
-use iroh_base::{RelayUrl, SecretKey};
+use iroh_base::{Identity, RelayUrl};
 #[cfg(not(wasm_browser))]
 use iroh_dns::dns::{DnsError, DnsResolver};
 #[cfg(wasm_browser)]
@@ -78,6 +78,16 @@ pub enum ConnectError {
     Dial { source: DialError },
     #[error("Unexpected status during upgrade: {code}")]
     UnexpectedUpgradeStatus { code: hyper::StatusCode },
+    /// The relay refused the upgrade with `400 Bad Request`.
+    ///
+    /// This is what a relay answers when it speaks none of the offered subprotocols,
+    /// so it most likely does not speak the handle relay protocol
+    /// (`iroh-relay-v2+handle`): a stock iroh relay registers clients by raw Ed25519
+    /// key and cannot register a key handle.
+    #[error(
+        "relay refused the handle relay protocol (status {code}): it is likely a stock iroh relay, which names clients by raw Ed25519 key and cannot register key handles"
+    )]
+    HandleProtocolRefused { code: hyper::StatusCode },
     #[error("Failed to upgrade response")]
     Upgrade {
         #[error(std_err)]
@@ -150,8 +160,9 @@ pub struct ClientBuilder {
     tls_config: Option<rustls::ClientConfig>,
     /// HTTP Proxy
     proxy_url: Option<Url>,
-    /// The secret key of this client.
-    secret_key: SecretKey,
+    /// The identity this client authenticates with: an Ed25519 or ML-DSA-44 key.
+    /// The relay registers the client under the handle of its public key.
+    identity: Identity,
     /// Optional authorization token.
     ///
     /// Sent as an `Authorization: Bearer` header on native targets and as
@@ -167,7 +178,7 @@ impl ClientBuilder {
     /// Create a new [`ClientBuilder`]
     pub fn new(
         url: impl Into<RelayUrl>,
-        secret_key: SecretKey,
+        identity: impl Into<Identity>,
         #[cfg(not(wasm_browser))] dns_resolver: DnsResolver,
     ) -> Self {
         ClientBuilder {
@@ -175,7 +186,7 @@ impl ClientBuilder {
             url: url.into(),
             tls_config: None,
             proxy_url: None,
-            secret_key,
+            identity: identity.into(),
             #[cfg(not(wasm_browser))]
             dns_resolver,
             key_cache: KeyCache::new(128),
@@ -325,7 +336,7 @@ impl ClientBuilder {
                 .expect("valid header name");
         }
 
-        if let Some(client_auth) = KeyMaterialClientAuth::new(&self.secret_key, &stream) {
+        if let Some(client_auth) = KeyMaterialClientAuth::new(&self.identity, &stream) {
             debug!("Using TLS key export for relay client authentication");
             builder = builder
                 .add_header(CLIENT_AUTH_HEADER, client_auth.into_header_value())
@@ -335,6 +346,12 @@ impl ClientBuilder {
         }
         let (conn, response) = builder.connect_on(stream).await.anyerr()?;
 
+        n0_error::ensure!(
+            response.status() != hyper::StatusCode::BAD_REQUEST,
+            ConnectError::HandleProtocolRefused {
+                code: response.status()
+            }
+        );
         n0_error::ensure!(
             response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS,
             ConnectError::UnexpectedUpgradeStatus {
@@ -357,7 +374,7 @@ impl ClientBuilder {
         let conn = Conn::new(
             conn,
             self.key_cache.clone(),
-            &self.secret_key,
+            &self.identity,
             protocol_version,
         )
         .await?;
@@ -429,7 +446,7 @@ impl ClientBuilder {
         let conn = Conn::new(
             ws_stream,
             self.key_cache.clone(),
-            &self.secret_key,
+            &self.identity,
             protocol_version,
         )
         .await?;

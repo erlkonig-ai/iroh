@@ -5,6 +5,14 @@
 //! 2. Check that the connecting client owns the secret key for its EndpointId ("is authentic"/"authentication")
 //! 3. Possibly check that the client has access to this relay, if the relay requires authorization.
 //!
+//! In this fork an EndpointId is a key handle: BLAKE3 over the typed public-key blob (a 16-byte
+//! scheme id followed by the canonical key, Ed25519 or ML-DSA-44). The client sends the blob
+//! and a signature in the blob's scheme; the relay checks the signature and registers the client
+//! under the blob's handle, never under 32 bytes the client merely names. The domain separation
+//! strings differ from stock iroh's, so a signature from one protocol is never accepted by the
+//! other, and the protocol is only spoken under its own websocket subprotocol names
+//! ([`crate::http::ProtocolVersion`]).
+//!
 //! Additional complexity comes from the fact that there's two ways that clients can authenticate with
 //! relays.
 //!
@@ -31,9 +39,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use data_encoding::BASE32HEX_NOPAD as HEX;
 #[cfg(not(wasm_browser))]
 use http::HeaderValue;
-#[cfg(feature = "server")]
-use iroh_base::Signature;
-use iroh_base::{PublicKey, SecretKey};
+use iroh_base::{EndpointId, Identity, IdentityScheme};
 use n0_error::{AnyError, anyerr, e, ensure, stack_error};
 use n0_future::{SinkExt, TryStreamExt};
 #[cfg(feature = "server")]
@@ -49,22 +55,24 @@ use crate::ExportKeyingMaterial;
 use crate::server::{Access, ClientRequest, DynAccessControl, OnDisconnectGuard};
 
 /// Domain separation string for the [`ServerChallenge`] signature
-const DOMAIN_SEP_CHALLENGE: &str = "iroh-relay handshake v1 challenge signature";
+const DOMAIN_SEP_CHALLENGE: &str = "iroh-relay handshake handle-v1 challenge signature";
 
 /// Domain separation label for [`KeyMaterialClientAuth`]'s use of [`ExportKeyingMaterial`]
 #[cfg(not(wasm_browser))]
-const DOMAIN_SEP_TLS_EXPORT_LABEL: &[u8] = b"iroh-relay handshake v1";
+const DOMAIN_SEP_TLS_EXPORT_LABEL: &[u8] = b"iroh-relay handshake handle-v1";
 
 /// Authentication message from the client.
 #[derive(derive_more::Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(wasm_browser, allow(unused))]
 pub(crate) struct KeyMaterialClientAuth {
-    /// The client's public key
-    pub(crate) public_key: PublicKey,
-    /// A signature of (a hash of) extracted key material.
+    /// The client's typed public-key blob; the client's EndpointId is its handle.
     #[serde(with = "serde_bytes")]
-    #[debug("{}", HEX.encode(signature))]
-    pub(crate) signature: [u8; 64],
+    #[debug("{}", HEX.encode(&key_blob[..key_blob.len().min(20)]))]
+    pub(crate) key_blob: Vec<u8>,
+    /// A signature, in the blob's scheme, of extracted key material.
+    #[serde(with = "serde_bytes")]
+    #[debug("{} bytes", signature.len())]
+    pub(crate) signature: Vec<u8>,
     /// Part of the extracted key material.
     ///
     /// Allows making sure we have the same underlying key material.
@@ -86,14 +94,16 @@ pub(crate) struct ServerChallenge {
 /// Used when authentication via [`KeyMaterialClientAuth`] didn't work.
 #[derive(derive_more::Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ClientAuth {
-    /// The client's public key, a.k.a. the `EndpointId`
-    pub(crate) public_key: PublicKey,
-    /// A signature of (a hash of) the [`ServerChallenge`].
+    /// The client's typed public-key blob; the client's `EndpointId` is its handle.
+    #[serde(with = "serde_bytes")]
+    #[debug("{}", HEX.encode(&key_blob[..key_blob.len().min(20)]))]
+    pub(crate) key_blob: Vec<u8>,
+    /// A signature, in the blob's scheme, of (a hash of) the [`ServerChallenge`].
     ///
     /// This is what provides the authentication.
     #[serde(with = "serde_bytes")]
-    #[debug("{}", HEX.encode(signature))]
-    pub(crate) signature: [u8; 64],
+    #[debug("{} bytes", signature.len())]
+    pub(crate) signature: Vec<u8>,
 }
 
 /// Confirmation of successful connection.
@@ -171,6 +181,8 @@ pub enum Error {
     #[cfg(feature = "server")]
     /// Failed to deserialize client auth header
     ClientAuthHeaderInvalid { value: HeaderValue },
+    #[error("Signing the relay challenge with our identity failed")]
+    SigningFailed {},
 }
 
 #[cfg(feature = "server")]
@@ -186,15 +198,37 @@ pub(crate) enum VerificationError {
         expected: [u8; 16],
         actual: [u8; 16],
     },
-    #[error(
-        "Client signature {signature:X?} for message {message:X?} invalid for public key {public_key}"
-    )]
+    #[error("Client key blob is not a known scheme id followed by a key of that scheme's length")]
+    KeyBlobMalformed,
+    #[error("Client signature for message {message:X?} invalid for endpoint {endpoint_id} ({scheme})")]
     SignatureInvalid {
-        source: iroh_base::SignatureError,
+        #[error(std_err)]
+        source: iroh_base::TypedSignatureError,
         message: Vec<u8>,
-        signature: [u8; 64],
-        public_key: PublicKey,
+        scheme: IdentityScheme,
+        endpoint_id: EndpointId,
     },
+}
+
+/// Checks a signature under a typed key blob, and returns the client's id: the blob's handle.
+#[cfg(feature = "server")]
+fn verify_typed(
+    key_blob: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(EndpointId, IdentityScheme), Box<VerificationError>> {
+    let (scheme, key) = IdentityScheme::split_blob(key_blob)
+        .ok_or_else(|| Box::new(e!(VerificationError::KeyBlobMalformed)))?;
+    let endpoint_id = EndpointId::from_raw(scheme.key_handle(key));
+    scheme.verify(key, message, signature).map_err(|err| {
+        Box::new(e!(VerificationError::SignatureInvalid {
+            source: err,
+            message: message.to_vec(),
+            scheme,
+            endpoint_id
+        }))
+    })?;
+    Ok((endpoint_id, scheme))
 }
 
 impl ServerChallenge {
@@ -222,28 +256,23 @@ impl ServerChallenge {
 
 impl ClientAuth {
     /// Generates a signature for the given challenge from the server.
-    pub(crate) fn new(secret_key: &SecretKey, challenge: &ServerChallenge) -> Self {
-        Self {
-            public_key: secret_key.public(),
-            signature: secret_key.sign(&challenge.message_to_sign()).to_bytes(),
-        }
+    pub(crate) fn new(identity: &Identity, challenge: &ServerChallenge) -> Result<Self, Error> {
+        Ok(Self {
+            key_blob: identity.public_key_blob(),
+            signature: identity
+                .sign(&challenge.message_to_sign())
+                .map_err(|_| e!(Error::SigningFailed))?,
+        })
     }
 
-    /// Verifies this client's authentication given the challenge this was sent in response to.
+    /// Verifies this client's authentication given the challenge this was sent in response to,
+    /// and returns the client's id and scheme.
     #[cfg(feature = "server")]
-    pub(crate) fn verify(&self, challenge: &ServerChallenge) -> Result<(), Box<VerificationError>> {
-        let message = challenge.message_to_sign();
-        self.public_key
-            .verify(&message, &Signature::from_bytes(&self.signature))
-            .map_err(|err| {
-                e!(VerificationError::SignatureInvalid {
-                    source: err,
-                    message: message.to_vec(),
-                    signature: self.signature,
-                    public_key: self.public_key
-                })
-            })
-            .map_err(Box::new)
+    pub(crate) fn verify(
+        &self,
+        challenge: &ServerChallenge,
+    ) -> Result<(EndpointId, IdentityScheme), Box<VerificationError>> {
+        verify_typed(&self.key_blob, &challenge.message_to_sign(), &self.signature)
     }
 }
 
@@ -251,19 +280,19 @@ impl ClientAuth {
 impl KeyMaterialClientAuth {
     /// Generates a client's authentication, similar to [`ClientAuth`], but by using TLS keying material
     /// instead of a received challenge.
-    pub(crate) fn new(secret_key: &SecretKey, io: &impl ExportKeyingMaterial) -> Option<Self> {
-        let public_key = secret_key.public();
+    pub(crate) fn new(identity: &Identity, io: &impl ExportKeyingMaterial) -> Option<Self> {
         let key_material = io.export_keying_material(
             [0u8; 32],
             DOMAIN_SEP_TLS_EXPORT_LABEL,
-            Some(secret_key.public().as_bytes()),
+            // The context is the id the client claims; the server derives it from the blob.
+            Some(identity.endpoint_id().as_bytes()),
         )?;
         // We split the export and only sign the first 16 bytes, and
         // pass through the last 16 bytes. See also the note in [Self::verify].
         let (message, suffix) = key_material.split_at(16);
         Some(Self {
-            public_key,
-            signature: secret_key.sign(message).to_bytes(),
+            key_blob: identity.public_key_blob(),
+            signature: identity.sign(message).ok()?,
             key_material_suffix: suffix.try_into().expect("hardcoded length"),
         })
     }
@@ -288,12 +317,15 @@ impl KeyMaterialClientAuth {
     pub(crate) fn verify(
         &self,
         io: &impl ExportKeyingMaterial,
-    ) -> Result<(), Box<VerificationError>> {
+    ) -> Result<(EndpointId, IdentityScheme), Box<VerificationError>> {
+        let (scheme, key) = IdentityScheme::split_blob(&self.key_blob)
+            .ok_or_else(|| Box::new(e!(VerificationError::KeyBlobMalformed)))?;
+        let claimed = EndpointId::from_raw(scheme.key_handle(key));
         let key_material = io
             .export_keying_material(
                 [0u8; 32],
                 DOMAIN_SEP_TLS_EXPORT_LABEL,
-                Some(self.public_key.as_bytes()),
+                Some(claimed.as_bytes()),
             )
             .ok_or_else(|| e!(VerificationError::NoKeyingMaterial))?;
         // We split the export and only sign the first 16 bytes, and
@@ -316,17 +348,7 @@ impl KeyMaterialClientAuth {
         // NOTE: We don't blake3-hash here as we do it in [`ServerChallenge::message_to_sign`],
         // because we already have a domain separation string and keyed hashing step in
         // the TLS export keying material above.
-        self.public_key
-            .verify(message, &Signature::from_bytes(&self.signature))
-            .map_err(|err| {
-                e!(VerificationError::SignatureInvalid {
-                    source: err,
-                    message: message.to_vec(),
-                    public_key: self.public_key,
-                    signature: self.signature
-                })
-            })
-            .map_err(Box::new)
+        verify_typed(&self.key_blob, message, &self.signature)
     }
 }
 
@@ -339,7 +361,7 @@ impl KeyMaterialClientAuth {
 /// This requires access to the client's secret key to sign a challenge.
 pub(crate) async fn clientside(
     io: &mut (impl BytesStreamSink + ExportKeyingMaterial),
-    secret_key: &SecretKey,
+    identity: &Identity,
 ) -> Result<ServerConfirmsAuth, Error> {
     let (tag, frame) = read_frame(
         io,
@@ -354,7 +376,7 @@ pub(crate) async fn clientside(
     let (tag, frame) = if tag == ServerChallenge::TAG {
         let challenge: ServerChallenge = deserialize_frame(frame)?;
 
-        let client_info = ClientAuth::new(secret_key, &challenge);
+        let client_info = ClientAuth::new(identity, &challenge)?;
         write_frame(io, client_info).await?;
 
         read_frame(io, &[ServerConfirmsAuth::TAG, ServerDeniesAuth::TAG]).await?
@@ -386,8 +408,10 @@ pub(crate) async fn clientside(
 #[derive(Debug)]
 #[must_use = "the protocol is not finished unless `authorize_if` is called"]
 pub struct SuccessfulAuthentication {
-    /// The authenticated client's public key.
-    pub client_key: PublicKey,
+    /// The authenticated client's id: the handle of the key blob it proved it holds.
+    pub client_id: EndpointId,
+    /// The scheme of that key.
+    pub client_scheme: IdentityScheme,
     /// The authentication mechanism that was used.
     pub mechanism: Mechanism,
 }
@@ -438,10 +462,11 @@ pub async fn serverside(
                 })
             })?;
 
-        if client_auth.verify(io).is_ok() {
-            trace!(?client_auth.public_key, "authentication succeeded via keying material");
+        if let Ok((client_id, client_scheme)) = client_auth.verify(io) {
+            trace!(%client_id, %client_scheme, "authentication succeeded via keying material");
             return Ok(SuccessfulAuthentication {
-                client_key: client_auth.public_key,
+                client_id,
+                client_scheme,
                 mechanism: Mechanism::SignedKeyMaterial,
             });
         }
@@ -455,21 +480,25 @@ pub async fn serverside(
     let (_, frame) = read_frame(io, &[ClientAuth::TAG]).await?;
     let client_auth: ClientAuth = deserialize_frame(frame)?;
 
-    if let Err(err) = client_auth.verify(&challenge) {
-        trace!(?client_auth.public_key, ?err, "authentication failed");
-        let denial = ServerDeniesAuth {
-            reason: "signature invalid".into(),
-        };
-        write_frame(io, denial.clone()).await?;
-        Err(e!(Error::ServerDeniedAuth {
-            reason: denial.reason
-        }))
-    } else {
-        trace!(?client_auth.public_key, "authentication succeeded via challenge");
-        Ok(SuccessfulAuthentication {
-            client_key: client_auth.public_key,
-            mechanism: Mechanism::SignedChallenge,
-        })
+    match client_auth.verify(&challenge) {
+        Err(err) => {
+            trace!(?err, "authentication failed");
+            let denial = ServerDeniesAuth {
+                reason: "signature invalid".into(),
+            };
+            write_frame(io, denial.clone()).await?;
+            Err(e!(Error::ServerDeniedAuth {
+                reason: denial.reason
+            }))
+        }
+        Ok((client_id, client_scheme)) => {
+            trace!(%client_id, %client_scheme, "authentication succeeded via challenge");
+            Ok(SuccessfulAuthentication {
+                client_id,
+                client_scheme,
+                mechanism: Mechanism::SignedChallenge,
+            })
+        }
     }
 }
 
@@ -512,13 +541,13 @@ impl SuccessfulAuthentication {
     /// * `io` - The WebSocket stream to send the authorization response on
     ///
     /// # Returns
-    /// * `Ok(PublicKey)` - The client's public key if authorization was granted
+    /// * `Ok(EndpointId)` - The client's id if authorization was granted
     /// * `Err(Error)` - If authorization was denied or communication failed
     pub async fn authorize_if(
         self,
         access: Access,
         io: &mut (impl BytesStreamSink + ExportKeyingMaterial),
-    ) -> Result<PublicKey, Error> {
+    ) -> Result<EndpointId, Error> {
         match access {
             Access::Allow => self.accept(io).await,
             Access::Deny { reason } => Err(self.deny(reason, io).await),
@@ -528,10 +557,10 @@ impl SuccessfulAuthentication {
     async fn accept(
         self,
         io: &mut (impl BytesStreamSink + ExportKeyingMaterial),
-    ) -> Result<PublicKey, Error> {
+    ) -> Result<EndpointId, Error> {
         trace!("authorizing client");
         write_frame(io, ServerConfirmsAuth).await?;
-        Ok(self.client_key)
+        Ok(self.client_id)
     }
 
     async fn deny(
@@ -606,7 +635,7 @@ fn deserialize_frame<F: Frame + serde::de::DeserializeOwned>(frame: Bytes) -> Re
 #[cfg(all(test, feature = "server"))]
 mod tests {
     use bytes::BytesMut;
-    use iroh_base::{PublicKey, SecretKey};
+    use iroh_base::{EndpointId, Identity, IdentityScheme, MlDsa44SecretKey, SecretKey};
     use n0_error::{AnyError, Result, StackResultExt, StdResultExt};
     use n0_future::{Sink, SinkExt, Stream, TryStreamExt};
     use n0_tracing_test::traced_test;
@@ -697,12 +726,15 @@ mod tests {
     }
 
     async fn simulate_handshake(
-        secret_key: &SecretKey,
+        identity: impl Into<Identity>,
         client_shared_secret: Option<u64>,
         server_shared_secret: Option<u64>,
-        restricted_to: Option<PublicKey>,
-    ) -> (Result<ServerConfirmsAuth>, Result<(PublicKey, Mechanism)>) {
-        let (client, server) = tokio::io::duplex(1024);
+        restricted_to: Option<EndpointId>,
+    ) -> (Result<ServerConfirmsAuth>, Result<(EndpointId, Mechanism)>) {
+        let identity = identity.into();
+        let secret_key = &identity;
+        // ML-DSA-44 frames are a few KiB.
+        let (client, server) = tokio::io::duplex(16 * 1024);
 
         let mut client_io = Framed::new(client, LengthDelimitedCodec::new())
             .map_ok(BytesMut::freeze)
@@ -730,7 +762,7 @@ mod tests {
                     .await
                     .context("serverside")?;
                 let mechanism = auth_n.mechanism;
-                let is_authorized = match restricted_to.is_none_or(|key| key == auth_n.client_key) {
+                let is_authorized = match restricted_to.is_none_or(|key| key == auth_n.client_id) {
                     true => Access::Allow,
                     false => Access::Deny { reason: None },
                 };
@@ -748,10 +780,10 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
 
         let secret_key = SecretKey::from_bytes(&rng.random());
-        let (client, server) = simulate_handshake(&secret_key, Some(42), Some(42), None).await;
+        let (client, server) = simulate_handshake(secret_key.clone(), Some(42), Some(42), None).await;
         client?;
         let (public_key, auth) = server?;
-        assert_eq!(public_key, secret_key.public());
+        assert_eq!(public_key, secret_key.endpoint_id());
         assert_eq!(auth, Mechanism::SignedKeyMaterial); // it got verified via shared key material
         Ok(())
     }
@@ -762,10 +794,10 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
 
         let secret_key = SecretKey::from_bytes(&rng.random());
-        let (client, server) = simulate_handshake(&secret_key, None, None, None).await;
+        let (client, server) = simulate_handshake(secret_key.clone(), None, None, None).await;
         client?;
         let (public_key, auth) = server?;
-        assert_eq!(public_key, secret_key.public());
+        assert_eq!(public_key, secret_key.endpoint_id());
         assert_eq!(auth, Mechanism::SignedChallenge);
         Ok(())
     }
@@ -777,10 +809,10 @@ mod tests {
 
         let secret_key = SecretKey::from_bytes(&rng.random());
         // mismatching shared secrets *might* happen with HTTPS proxies that don't also middle-man the shared secret
-        let (client, server) = simulate_handshake(&secret_key, Some(10), Some(99), None).await;
+        let (client, server) = simulate_handshake(secret_key.clone(), Some(10), Some(99), None).await;
         client?;
         let (public_key, auth) = server?;
-        assert_eq!(public_key, secret_key.public());
+        assert_eq!(public_key, secret_key.endpoint_id());
         assert_eq!(auth, Mechanism::SignedChallenge);
         Ok(())
     }
@@ -791,10 +823,10 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let secret_key = SecretKey::from_bytes(&rng.random());
         // clients might not have access to shared secrets
-        let (client, server) = simulate_handshake(&secret_key, None, Some(99), None).await;
+        let (client, server) = simulate_handshake(secret_key.clone(), None, Some(99), None).await;
         client?;
         let (public_key, auth) = server?;
-        assert_eq!(public_key, secret_key.public());
+        assert_eq!(public_key, secret_key.endpoint_id());
         assert_eq!(auth, Mechanism::SignedChallenge);
         Ok(())
     }
@@ -804,11 +836,11 @@ mod tests {
     async fn test_handshake_with_auth_positive() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let secret_key = SecretKey::from_bytes(&rng.random());
-        let public_key = secret_key.public();
-        let (client, server) = simulate_handshake(&secret_key, None, None, Some(public_key)).await;
+        let public_key = secret_key.endpoint_id();
+        let (client, server) = simulate_handshake(secret_key.clone(), None, None, Some(public_key)).await;
         client?;
         let (public_key, _) = server?;
-        assert_eq!(public_key, secret_key.public());
+        assert_eq!(public_key, secret_key.endpoint_id());
         Ok(())
     }
 
@@ -817,10 +849,10 @@ mod tests {
     async fn test_handshake_with_auth_negative() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let secret_key = SecretKey::from_bytes(&rng.random());
-        let public_key = secret_key.public();
+        let public_key = secret_key.endpoint_id();
         let wrong_secret_key = SecretKey::from_bytes(&rng.random());
         let (client, server) =
-            simulate_handshake(&wrong_secret_key, None, None, Some(public_key)).await;
+            simulate_handshake(wrong_secret_key.clone(), None, None, Some(public_key)).await;
         assert!(client.is_err());
         assert!(server.is_err());
         Ok(())
@@ -831,10 +863,10 @@ mod tests {
     async fn test_handshake_via_shared_secret_with_auth_negative() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let secret_key = SecretKey::from_bytes(&rng.random());
-        let public_key = secret_key.public();
+        let public_key = secret_key.endpoint_id();
         let wrong_secret_key = SecretKey::from_bytes(&rng.random());
         let (client, server) =
-            simulate_handshake(&wrong_secret_key, Some(42), Some(42), Some(public_key)).await;
+            simulate_handshake(wrong_secret_key.clone(), Some(42), Some(42), Some(public_key)).await;
         assert!(client.is_err());
         assert!(server.is_err());
         Ok(())
@@ -845,12 +877,12 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let secret_key = SecretKey::from_bytes(&rng.random());
         let challenge = ServerChallenge::new(&mut rng);
-        let client_auth = ClientAuth::new(&secret_key, &challenge);
+        let client_auth = ClientAuth::new(&secret_key.clone().into(), &challenge)?;
 
         let bytes = postcard::to_allocvec(&client_auth).anyerr()?;
         let decoded: ClientAuth = postcard::from_bytes(&bytes).anyerr()?;
 
-        assert_eq!(client_auth.public_key, decoded.public_key);
+        assert_eq!(client_auth.key_blob, decoded.key_blob);
         assert_eq!(client_auth.signature, decoded.signature);
 
         Ok(())
@@ -861,7 +893,7 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let secret_key = SecretKey::from_bytes(&rng.random());
         let client_auth = KeyMaterialClientAuth::new(
-            &secret_key,
+            &secret_key.into(),
             &TestKeyingMaterial {
                 inner: (),
                 shared_secret: Some(42),
@@ -872,7 +904,7 @@ mod tests {
         let bytes = postcard::to_allocvec(&client_auth).anyerr()?;
         let decoded: KeyMaterialClientAuth = postcard::from_bytes(&bytes).anyerr()?;
 
-        assert_eq!(client_auth.public_key, decoded.public_key);
+        assert_eq!(client_auth.key_blob, decoded.key_blob);
         assert_eq!(client_auth.signature, decoded.signature);
 
         Ok(())
@@ -883,7 +915,7 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let secret_key = SecretKey::from_bytes(&rng.random());
         let challenge = ServerChallenge::new(&mut rng);
-        let client_auth = ClientAuth::new(&secret_key, &challenge);
+        let client_auth = ClientAuth::new(&secret_key.clone().into(), &challenge)?;
         assert!(client_auth.verify(&challenge).is_ok());
 
         Ok(())
@@ -897,9 +929,114 @@ mod tests {
             inner: (),
             shared_secret: Some(42),
         };
-        let client_auth = KeyMaterialClientAuth::new(&secret_key, &io).anyerr()?;
+        let client_auth = KeyMaterialClientAuth::new(&secret_key.into(), &io).anyerr()?;
         assert!(client_auth.verify(&io).is_ok());
 
+        Ok(())
+    }
+
+    fn ml(seed: u8) -> MlDsa44SecretKey {
+        MlDsa44SecretKey::from_seed(&[seed; 32]).expect("seed")
+    }
+
+    /// An ML-DSA-44 client registers under the handle of its key blob, by either mechanism.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_ml_dsa_44_handshake_both_mechanisms() -> Result {
+        let key = ml(9);
+        let id = key.endpoint_id();
+        for (client_secret, server_secret, expected) in [
+            (Some(42), Some(42), Mechanism::SignedKeyMaterial),
+            (None, None, Mechanism::SignedChallenge),
+            (Some(10), Some(99), Mechanism::SignedChallenge),
+        ] {
+            let (client, server) =
+                simulate_handshake(key.clone(), client_secret, server_secret, None).await;
+            client?;
+            let (seen, mechanism) = server?;
+            assert_eq!(seen, id);
+            assert_eq!(mechanism, expected);
+        }
+        Ok(())
+    }
+
+    /// The Ed25519 client registers under its key handle, not its raw key.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_ed25519_registers_under_handle_not_raw_key() -> Result {
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let (client, server) = simulate_handshake(key.clone(), None, None, None).await;
+        client?;
+        let (seen, _) = server?;
+        assert_eq!(seen, key.endpoint_id());
+        assert_ne!(seen.as_bytes(), key.public().as_bytes());
+        Ok(())
+    }
+
+    /// A signature made for one challenge does not answer another.
+    #[test]
+    fn test_replayed_challenge_signature_is_refused() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        for identity in [Identity::from(ml(9)), Identity::from(SecretKey::from_bytes(&[7; 32]))] {
+            let first = ServerChallenge::new(&mut rng);
+            let second = ServerChallenge::new(&mut rng);
+            let auth = ClientAuth::new(&identity, &first)?;
+            assert!(auth.verify(&first).is_ok());
+            assert!(auth.verify(&second).is_err());
+        }
+        Ok(())
+    }
+
+    /// Naming someone else's key blob, with a signature from one's own key, is refused, for
+    /// every pair of schemes; so is a blob that is not a scheme id and a key of its length.
+    #[test]
+    fn test_someone_elses_key_blob_is_refused() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let victims = [Identity::from(ml(9)), Identity::from(SecretKey::from_bytes(&[7; 32]))];
+        let attackers = [Identity::from(ml(11)), Identity::from(SecretKey::from_bytes(&[12; 32]))];
+        let io = TestKeyingMaterial {
+            inner: (),
+            shared_secret: Some(42),
+        };
+        for victim in &victims {
+            for attacker in &attackers {
+                let challenge = ServerChallenge::new(&mut rng);
+                let mut auth = ClientAuth::new(attacker, &challenge)?;
+                auth.key_blob = victim.public_key_blob();
+                assert!(auth.verify(&challenge).is_err());
+
+                let mut km = KeyMaterialClientAuth::new(attacker, &io).anyerr()?;
+                km.key_blob = victim.public_key_blob();
+                assert!(km.verify(&io).is_err());
+            }
+        }
+        let challenge = ServerChallenge::new(&mut rng);
+        let mut auth = ClientAuth::new(&victims[0], &challenge)?;
+        auth.key_blob.pop();
+        assert!(auth.verify(&challenge).is_err());
+        auth.key_blob = victims[0].public_key_bytes();
+        assert!(auth.verify(&challenge).is_err());
+        Ok(())
+    }
+
+    /// A stock iroh-relay v1 signature (raw Ed25519 key, stock domain separation) is not a
+    /// valid answer here, even with the right key blob.
+    #[test]
+    fn test_stock_domain_signature_is_refused() -> Result {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let challenge = ServerChallenge::new(&mut rng);
+        let stock_message =
+            blake3::derive_key("iroh-relay handshake v1 challenge signature", &challenge.challenge);
+        let auth = ClientAuth {
+            key_blob: Identity::from(key.clone()).public_key_blob(),
+            signature: key.sign(&stock_message).to_bytes().to_vec(),
+        };
+        assert!(auth.verify(&challenge).is_err());
+        assert_eq!(
+            IdentityScheme::split_blob(&auth.key_blob).map(|(s, _)| s),
+            Some(IdentityScheme::Ed25519)
+        );
         Ok(())
     }
 }

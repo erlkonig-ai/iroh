@@ -871,8 +871,8 @@ impl Inner {
         trace!(?authentication.mechanism, "accept: verified authentication");
 
         let request = ClientRequest::new(
-            // The relay protocol names clients by their raw key.
-            iroh_base::EndpointId::from_raw(*authentication.client_key.as_bytes()),
+            // The client's id is the handle of the key blob it proved it holds.
+            authentication.client_id,
             protocol_version,
             request_parts,
         );
@@ -1315,7 +1315,7 @@ mod tests {
         key: SecretKey,
         server_url: Url,
     ) -> Result<(EndpointId, Client), ConnectError> {
-        let public_key = iroh_base::EndpointId::from_raw(*key.public().as_bytes());
+        let public_key = key.endpoint_id();
         let client = ClientBuilder::new(server_url, key, DnsResolver::new()).tls_client_config(
             CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
@@ -1362,10 +1362,11 @@ mod tests {
         let addr = server.addr();
 
         for offered in [
-            "iroh-relay-v2,iroh-relay-v1",
-            "iroh-relay-v1,iroh-relay-v2",
-            "baz, iroh-relay-v1, iroh-relay-v2, boo",
-            "foo, iroh-relay-v2, bar",
+            "iroh-relay-v2+handle,iroh-relay-v1+handle",
+            "iroh-relay-v1+handle,iroh-relay-v2+handle",
+            "baz, iroh-relay-v1+handle, iroh-relay-v2+handle, boo",
+            "foo, iroh-relay-v2+handle, bar",
+            "iroh-relay-v2, iroh-relay-v2+handle",
         ] {
             let ws_uri = format!("ws://{addr}{RELAY_PATH}");
             let (_stream, response) = tokio_websockets::ClientBuilder::new()
@@ -1383,7 +1384,24 @@ mod tests {
                 .headers()
                 .get(SEC_WEBSOCKET_PROTOCOL)
                 .expect("Sec-WebSocket-Protocol response header is present");
-            assert_eq!(negotiated, "iroh-relay-v2", "offered={offered}");
+            assert_eq!(negotiated, "iroh-relay-v2+handle", "offered={offered}");
+        }
+
+        // A stock client's offer names no version this relay speaks: the upgrade is refused
+        // before any handshake frame.
+        for offered in ["iroh-relay-v2,iroh-relay-v1", "iroh-relay-v2", "iroh-relay-v1"] {
+            let ws_uri = format!("ws://{addr}{RELAY_PATH}");
+            let res = tokio_websockets::ClientBuilder::new()
+                .uri(&ws_uri)
+                .expect("valid websocket URI")
+                .add_header(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_str(offered).expect("valid subprotocol header value"),
+                )
+                .expect("header accepted by websocket client")
+                .connect()
+                .await;
+            assert!(res.is_err(), "stock offer {offered} was upgraded");
         }
 
         server.shutdown();
@@ -1477,7 +1495,8 @@ mod tests {
     async fn make_test_client(client: tokio::io::DuplexStream, key: &SecretKey) -> Result<Conn> {
         let client = crate::client::streams::MaybeTlsStream::Test(client);
         let client = tokio_websockets::ClientBuilder::new().take_over(client);
-        let client = Conn::new(client, KeyCache::test(), key, Default::default()).await?;
+        let identity = iroh_base::Identity::from(key.clone());
+        let client = Conn::new(client, KeyCache::test(), &identity, Default::default()).await?;
         Ok(client)
     }
 
@@ -1499,7 +1518,7 @@ mod tests {
 
         info!("Create client A and connect it to the server.");
         let key_a = SecretKey::from_bytes(&rng.random());
-        let public_key_a = iroh_base::EndpointId::from_raw(*key_a.public().as_bytes());
+        let public_key_a = key_a.endpoint_id();
         let (client_a, rw_a) = tokio::io::duplex(10);
         let s = service.clone();
         let handler_task = tokio::spawn(async move {
@@ -1515,7 +1534,7 @@ mod tests {
 
         info!("Create client B and connect it to the server.");
         let key_b = SecretKey::from_bytes(&rng.random());
-        let public_key_b = iroh_base::EndpointId::from_raw(*key_b.public().as_bytes());
+        let public_key_b = key_b.endpoint_id();
         let (client_b, rw_b) = tokio::io::duplex(10);
         let s = service.clone();
         let handler_task = tokio::spawn(async move {
@@ -1611,7 +1630,7 @@ mod tests {
 
         info!("Create client A and connect it to the server.");
         let key_a = SecretKey::from_bytes(&rng.random());
-        let public_key_a = iroh_base::EndpointId::from_raw(*key_a.public().as_bytes());
+        let public_key_a = key_a.endpoint_id();
         let (client_a, rw_a) = tokio::io::duplex(10);
         let s = service.clone();
         let handler_task = tokio::spawn(async move {
@@ -1627,7 +1646,7 @@ mod tests {
 
         info!("Create client B and connect it to the server.");
         let key_b = SecretKey::from_bytes(&rng.random());
-        let public_key_b = iroh_base::EndpointId::from_raw(*key_b.public().as_bytes());
+        let public_key_b = key_b.endpoint_id();
         let (client_b, rw_b) = tokio::io::duplex(10);
         let s = service.clone();
         let handler_task = tokio::spawn(async move {

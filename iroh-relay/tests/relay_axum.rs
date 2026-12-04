@@ -188,7 +188,7 @@ async fn handle_relay_websocket(
     trace!(?authentication.mechanism, "verified authentication");
 
     let request = ClientRequest::new(
-        iroh_base::EndpointId::from_raw(*authentication.client_key.as_bytes()),
+        authentication.client_id,
         ProtocolVersion::V2,
         request_parts,
     );

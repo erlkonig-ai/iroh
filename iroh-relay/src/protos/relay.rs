@@ -409,8 +409,7 @@ impl RelayToClientMsg {
             FrameType::RelayToClientDatagram | FrameType::RelayToClientDatagramBatch => {
                 ensure!(content.len() >= EndpointId::LENGTH, Error::InvalidFrame);
 
-                let remote_endpoint_id =
-                    raw_key_id(cache.key_from_slice(&content[..EndpointId::LENGTH])?);
+                let remote_endpoint_id = cache.key_from_slice(&content[..EndpointId::LENGTH])?;
                 let datagrams = Datagrams::from_bytes(
                     content.slice(EndpointId::LENGTH..),
                     frame_type == FrameType::RelayToClientDatagramBatch,
@@ -423,7 +422,7 @@ impl RelayToClientMsg {
             FrameType::EndpointGone => {
                 ensure!(content.len() == EndpointId::LENGTH, Error::InvalidFrame);
                 let endpoint_id = cache.key_from_slice(content.as_ref())?;
-                Self::EndpointGone(raw_key_id(endpoint_id))
+                Self::EndpointGone(endpoint_id)
             }
             FrameType::Ping => {
                 ensure!(content.len() == 8, Error::InvalidFrame);
@@ -550,8 +549,7 @@ impl ClientToRelayMsg {
             FrameType::ClientToRelayDatagram | FrameType::ClientToRelayDatagramBatch => {
                 ensure!(content.len() >= EndpointId::LENGTH, Error::InvalidFrame);
 
-                let dst_endpoint_id =
-                    raw_key_id(cache.key_from_slice(&content[..EndpointId::LENGTH])?);
+                let dst_endpoint_id = cache.key_from_slice(&content[..EndpointId::LENGTH])?;
                 let datagrams = Datagrams::from_bytes(
                     content.slice(EndpointId::LENGTH..),
                     frame_type == FrameType::ClientToRelayDatagramBatch,
@@ -579,13 +577,6 @@ impl ClientToRelayMsg {
         };
         Ok(res)
     }
-}
-
-/// The relay protocol names clients by their raw Ed25519 key. In this fork an
-/// endpoint's own id is a key handle instead, so iroh refuses to run a relay
-/// transport; these frames keep the stock meaning.
-fn raw_key_id(key: iroh_base::PublicKey) -> EndpointId {
-    EndpointId::from_raw(*key.as_bytes())
 }
 
 #[cfg(test)]

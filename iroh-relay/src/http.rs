@@ -15,7 +15,11 @@ pub const RELAY_PATH: &str = "/relay";
 pub const RELAY_PROBE_PATH: &str = "/ping";
 
 /// The HTTP header name for relay client authentication
-pub const CLIENT_AUTH_HEADER: HeaderName = HeaderName::from_static("x-iroh-relay-client-auth-v1");
+///
+/// The fork's own name: its value carries a typed key blob, which a stock relay must not read
+/// as a stock header (and does not, since it never looks for this name).
+pub const CLIENT_AUTH_HEADER: HeaderName =
+    HeaderName::from_static("x-iroh-relay-client-auth-handle-v1");
 
 /// The URL query parameter name used to pass the authorization token when
 /// HTTP headers are not available (notably, in browsers).
@@ -47,15 +51,20 @@ pub(crate) const AUTH_TOKEN_URL_QUERY_PARAM: &str = "token";
 #[strum(parse_err_ty = UnsupportedRelayProtocolVersion, parse_err_fn = strum_err_fn)]
 #[non_exhaustive]
 // Needs to be ordered with newest version last, so that the `Ord` impl orders by latest version as max.
+//
+// In this fork both versions authenticate clients by typed key blob and name them by key handle
+// (see `protos::handshake`). The frames are stock iroh's, but the names are the fork's own, so a
+// stock relay and a forked client, or a forked relay and a stock client, find no common version
+// and the relay refuses the upgrade before any handshake frame is read.
 pub enum ProtocolVersion {
-    /// Version 1 (the only version supported until iroh 0.98.0)
-    #[strum(serialize = "iroh-relay-v1")]
+    /// Version 1 frames (the only version supported until iroh 0.98.0), handle handshake
+    #[strum(serialize = "iroh-relay-v1+handle")]
     V1,
-    /// Version 2 (added in iroh 0.98.0)
+    /// Version 2 frames (added in iroh 0.98.0), handle handshake
     /// - Removed `Health` frame (id 11)
     /// - Added `Status` frame (id 13)
     #[default]
-    #[strum(serialize = "iroh-relay-v2")]
+    #[strum(serialize = "iroh-relay-v2+handle")]
     V2,
 }
 
