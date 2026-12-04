@@ -623,7 +623,7 @@ impl AddressDirectory {
     ) -> Result<PutOutcome, PutError> {
         let statement =
             AddressStatement::verify(bytes, endpoint_id, now).map_err(PutError::Statement)?;
-        self.insert(statement, now)
+        self.accept(statement, now)
     }
 
     /// Takes back a statement this directory accepted before, from its own record of
@@ -635,7 +635,7 @@ impl AddressDirectory {
     /// as always, so the record can only carry marks the key holders signed.
     pub fn restore(&mut self, bytes: &[u8], now: u64) -> Result<PutOutcome, PutError> {
         let statement = AddressStatement::verify_signed(bytes).map_err(PutError::Statement)?;
-        self.insert(statement, now)
+        self.accept(statement, now)
     }
 
     /// Whether the directory has accepted a statement for `endpoint_id`, expired or not.
@@ -648,42 +648,72 @@ impl AddressDirectory {
         self.high_water.len()
     }
 
-    fn insert(&mut self, statement: AddressStatement, now: u64) -> Result<PutOutcome, PutError> {
-        let endpoint_id = statement.endpoint_id;
-        let mark = self
-            .high_water
-            .entry(endpoint_id)
-            .or_insert(statement.issued_at);
-        if *mark > statement.issued_at {
+    /// What [`accept`](Self::accept) would do with `statement` at `now`, without
+    /// changing anything.
+    ///
+    /// A service that keeps a durable record of what it accepted can ask first, write
+    /// the record, and only then accept, so what it serves never runs ahead of what
+    /// it would restore.
+    pub fn preview(&self, statement: &AddressStatement, now: u64) -> Result<PutOutcome, PutError> {
+        if let Some(&mark) = self.high_water.get(&statement.endpoint_id)
+            && mark > statement.issued_at
+        {
             return Err(PutError::NotNewer {
-                held: *mark,
+                held: mark,
                 offered: statement.issued_at,
             });
         }
-        *mark = statement.issued_at;
-        let held = self.held.entry(endpoint_id).or_default();
-        held.retain(|h| now < h.expires_at && h.issued_at >= statement.issued_at);
         if now >= statement.expires_at {
             // Only `restore` gets here: the mark is raised, nothing more is served.
-            if held.is_empty() {
-                self.held.remove(&endpoint_id);
-            }
             return Ok(PutOutcome::Stored);
         }
-        match held.first().map(|h| h.issued_at) {
-            Some(at) if at == statement.issued_at => {
-                if held.iter().any(|h| h.bytes == statement.bytes) {
-                    Ok(PutOutcome::Unchanged)
-                } else {
-                    held.push(statement);
-                    Ok(PutOutcome::Conflicting)
-                }
-            }
-            _ => {
-                *held = vec![statement];
-                Ok(PutOutcome::Stored)
-            }
+        // Everything held that is still live and not older than `statement` was issued
+        // at the same time: nothing held is newer than the mark.
+        let mut same = self
+            .held
+            .get(&statement.endpoint_id)
+            .into_iter()
+            .flatten()
+            .filter(|h| now < h.expires_at && h.issued_at >= statement.issued_at)
+            .peekable();
+        if same.peek().is_none() {
+            Ok(PutOutcome::Stored)
+        } else if same.any(|h| h.bytes == statement.bytes) {
+            Ok(PutOutcome::Unchanged)
+        } else {
+            Ok(PutOutcome::Conflicting)
         }
+    }
+
+    /// Accepts a statement that has already been verified, as [`put`](Self::put) and
+    /// [`restore`](Self::restore) do once they have checked it. Expired statements
+    /// only raise the mark, as with `restore`.
+    pub fn accept(
+        &mut self,
+        statement: AddressStatement,
+        now: u64,
+    ) -> Result<PutOutcome, PutError> {
+        let outcome = self.preview(&statement, now)?;
+        let endpoint_id = statement.endpoint_id;
+        self.high_water.insert(endpoint_id, statement.issued_at);
+        let held = self.held.entry(endpoint_id).or_default();
+        held.retain(|h| now < h.expires_at && h.issued_at >= statement.issued_at);
+        if now < statement.expires_at && outcome != PutOutcome::Unchanged {
+            held.push(statement);
+        }
+        if held.is_empty() {
+            self.held.remove(&endpoint_id);
+        }
+        Ok(outcome)
+    }
+
+    /// Forgets everything about `endpoint_id`: what is held and its high-water mark.
+    ///
+    /// Only safe once no statement the endpoint signed before can still be valid, for
+    /// example a retention period after the newest one expired.
+    pub fn forget(&mut self, endpoint_id: EndpointId) {
+        self.held.remove(&endpoint_id);
+        self.high_water.remove(&endpoint_id);
     }
 
     /// The statements held for `endpoint_id` that have not expired at `now`.
