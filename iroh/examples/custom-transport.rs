@@ -136,10 +136,10 @@ async fn main() -> Result<()> {
     let s2 = SecretKey::from([1u8; 32]);
 
     // Create transports and configure builders with transport + address lookup
-    let t1 = network.create_transport(s1.public())?;
+    let t1 = network.create_transport(s1.endpoint_id())?;
     let ep1 = args.configure(s1.clone(), t1).bind().await?;
 
-    let t2 = network.create_transport(s2.public())?;
+    let t2 = network.create_transport(s2.endpoint_id())?;
     let ep2 = args.configure(s2.clone(), t2).bind().await?;
     println!("ep2 addr: {:?}", ep2.addr());
     let server = Router::builder(ep2).accept(ALPN, Echo).spawn();

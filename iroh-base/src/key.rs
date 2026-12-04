@@ -57,17 +57,177 @@ impl Ord for PublicKey {
 
 /// The identifier for an endpoint in the (iroh) network.
 ///
-/// Each endpoint in iroh has a unique identifier created as a cryptographic key.  This can be
-/// used to globally identify an endpoint.  Since it is also a cryptographic key it is also the
-/// mechanism by which all traffic is always encrypted for a specific endpoint only.
+/// An opaque 32-byte identifier. For an endpoint with an Ed25519 identity it is the
+/// endpoint's Ed25519 [`PublicKey`], exactly as in stock iroh, so ids, relay frames,
+/// discovery records and the TLS server name are unchanged for such endpoints. For an
+/// endpoint with another identity scheme it is the 32-byte handle of that scheme's
+/// public key, and it need not be a valid Ed25519 point.
 ///
-/// This is equivalent to [`PublicKey`].  By convention we will (or should) use `PublicKey`
-/// as type name when performing cryptographic operations, but use `EndpointId` when referencing
-/// an endpoint.  E.g.:
-///
-/// - `encrypt(key: PublicKey)`
-/// - `send_to(endpoint: EndpointId)`
-pub type EndpointId = PublicKey;
+/// Because the bytes alone do not say which scheme produced them, an `EndpointId` is
+/// never interpreted as a key by itself: authentication derives the id from a presented,
+/// typed public key and compares. [`EndpointId::as_public_key`] exists only for the
+/// Ed25519-only paths (relay handshake, pkarr), which must know the id is Ed25519.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct EndpointId([u8; 32]);
+
+impl EndpointId {
+    /// The length of an `EndpointId`, in bytes.
+    pub const LENGTH: usize = 32;
+
+    /// Get this id as a byte array.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Construct an `EndpointId` from its 32 bytes. Every 32-byte value is a valid id.
+    pub const fn from_raw(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Construct an `EndpointId` from its 32 bytes.
+    ///
+    /// Never fails: every 32-byte value is an id. The `Result` keeps the stock
+    /// signature, under which the bytes had to be an Ed25519 point.
+    pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, KeyParsingError> {
+        Ok(Self(*bytes))
+    }
+
+    /// Interpret this id as an Ed25519 public key.
+    ///
+    /// Only for paths that know the endpoint's identity is Ed25519 (the relay
+    /// handshake and pkarr). Succeeding says nothing about the scheme: a handle of
+    /// another scheme's key can also happen to be a valid Ed25519 point.
+    pub fn as_public_key(&self) -> Result<PublicKey, KeyParsingError> {
+        PublicKey::from_bytes(&self.0)
+    }
+
+    /// Convert to a hex string limited to the first 5 bytes for a friendly string
+    /// representation of the id.
+    pub fn fmt_short(&self) -> impl Display + Copy + 'static {
+        PublicKeyShort(
+            self.0[0..5]
+                .try_into()
+                .expect("slice with incorrect length"),
+        )
+    }
+
+    /// Encodes this id in z-base-32, the encoding used by pkarr domain names.
+    pub fn to_z32(&self) -> String {
+        Z_BASE_32.encode(self.as_bytes())
+    }
+
+    /// Parses an id from its z-base-32 encoding.
+    pub fn from_z32(s: &str) -> Result<Self, KeyParsingError> {
+        let bytes = Z_BASE_32
+            .decode(s.as_bytes())
+            .map_err(|_| e!(KeyParsingError::FailedToDecodeBase32))?;
+        Self::try_from(bytes.as_slice())
+    }
+}
+
+impl From<PublicKey> for EndpointId {
+    fn from(key: PublicKey) -> Self {
+        Self(*key.as_bytes())
+    }
+}
+
+impl From<&PublicKey> for EndpointId {
+    fn from(key: &PublicKey) -> Self {
+        Self(*key.as_bytes())
+    }
+}
+
+impl Borrow<[u8; 32]> for EndpointId {
+    fn borrow(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Deref for EndpointId {
+    type Target = [u8; 32];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for EndpointId {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl TryFrom<&[u8]> for EndpointId {
+    type Error = KeyParsingError;
+
+    #[inline]
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let bytes: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| e!(KeyParsingError::InvalidLength))?;
+        Ok(Self(bytes))
+    }
+}
+
+impl TryFrom<&[u8; 32]> for EndpointId {
+    type Error = KeyParsingError;
+
+    #[inline]
+    fn try_from(bytes: &[u8; 32]) -> Result<Self, Self::Error> {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl Debug for EndpointId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EndpointId({})", data_encoding::HEXLOWER.encode(&self.0))
+    }
+}
+
+impl Display for EndpointId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", data_encoding::HEXLOWER.encode(&self.0))
+    }
+}
+
+/// Parses an [`EndpointId`] from its hex or base32 encoding. Any 32 bytes are accepted.
+impl FromStr for EndpointId {
+    type Err = KeyParsingError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(decode_base32_hex(s)?))
+    }
+}
+
+/// Same encoding as [`PublicKey`]: a string when human readable, otherwise 32 bytes.
+impl Serialize for EndpointId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.to_string())
+        } else {
+            self.0.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EndpointId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if deserializer.is_human_readable() {
+            let s = String::deserialize(deserializer)?;
+            Self::from_str(&s).map_err(serde::de::Error::custom)
+        } else {
+            let data: [u8; 32] = serde::Deserialize::deserialize(deserializer)?;
+            Ok(Self(data))
+        }
+    }
+}
 
 impl Hash for PublicKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -299,6 +459,13 @@ impl SecretKey {
     pub fn public(&self) -> PublicKey {
         let key = self.0.verifying_key().to_bytes();
         PublicKey(CompressedEdwardsY(key))
+    }
+
+    /// The [`EndpointId`] of an endpoint using this [`SecretKey`] as its identity.
+    ///
+    /// This is the one place the endpoint id of an Ed25519 identity is derived.
+    pub fn endpoint_id(&self) -> EndpointId {
+        EndpointId::from(self.public())
     }
 
     /// Generate a new [`SecretKey`] with a randomness generator.
@@ -551,6 +718,57 @@ mod tests {
     fn test_regression_parse_endpoint_id_panic() {
         let not_a_endpoint_id = "foobarbaz";
         assert!(PublicKey::from_str(not_a_endpoint_id).is_err());
+    }
+
+    /// 32 bytes that are not a valid Ed25519 point.
+    fn non_point() -> [u8; 32] {
+        (0u8..=255)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[0] = i;
+                b[31] = 0x7f;
+                b
+            })
+            .find(|b| PublicKey::from_bytes(b).is_err())
+            .expect("some y coordinate has no point")
+    }
+
+    #[test]
+    fn endpoint_id_is_opaque() {
+        let bytes = non_point();
+        let id = EndpointId::from_bytes(&bytes).unwrap();
+        assert_eq!(id.as_bytes(), &bytes);
+        assert!(id.as_public_key().is_err());
+        assert_eq!(EndpointId::from_str(&id.to_string()).unwrap(), id);
+        assert_eq!(EndpointId::from_z32(&id.to_z32()).unwrap(), id);
+        assert_eq!(EndpointId::try_from(&bytes[..]).unwrap(), id);
+        assert!(EndpointId::try_from(&bytes[..31]).is_err());
+    }
+
+    #[test]
+    fn endpoint_id_wire_format_matches_public_key() {
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let id = key.endpoint_id();
+        let public = key.public();
+        assert_eq!(
+            postcard::to_stdvec(&id).unwrap(),
+            postcard::to_stdvec(&public).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&id).unwrap(),
+            serde_json::to_string(&public).unwrap()
+        );
+        assert_eq!(id.to_string(), public.to_string());
+        assert_eq!(id.to_z32(), public.to_z32());
+        let back: EndpointId = postcard::from_bytes(&postcard::to_stdvec(&id).unwrap()).unwrap();
+        assert_eq!(back, id);
+        let back: EndpointId = serde_json::from_str(&serde_json::to_string(&id).unwrap()).unwrap();
+        assert_eq!(back, id);
+        let bytes = non_point();
+        let opaque = EndpointId::from_bytes(&bytes).unwrap();
+        let back: EndpointId =
+            postcard::from_bytes(&postcard::to_stdvec(&opaque).unwrap()).unwrap();
+        assert_eq!(back, opaque);
     }
 
     #[test]

@@ -305,7 +305,7 @@ impl PkarrPublisher {
         addr_filter: AddrFilter,
     ) -> Self {
         debug!("creating pkarr publisher that publishes to {pkarr_relay}");
-        let endpoint_id = secret_key.public();
+        let endpoint_id = secret_key.endpoint_id();
 
         #[cfg(wasm_browser)]
         let pkarr_client = PkarrRelayClient::new(pkarr_relay);
@@ -648,8 +648,13 @@ impl PkarrRelayClient {
             .bytes()
             .await
             .map_err(|err| e!(PkarrError::HttpPayload, anyerr!(err)))?;
-        let packet = SignedPacket::from_relay_payload(&endpoint_id, &payload)
-            .map_err(|err| e!(PkarrError::Verify, err))?;
+        let packet = SignedPacket::from_relay_payload(
+            &endpoint_id
+                .as_public_key()
+                .map_err(|err| e!(PkarrError::PublicKey, err))?,
+            &payload,
+        )
+        .map_err(|err| e!(PkarrError::Verify, err))?;
         Ok(packet)
     }
 

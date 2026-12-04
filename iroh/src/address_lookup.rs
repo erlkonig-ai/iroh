@@ -1269,7 +1269,7 @@ mod test_dns_pkarr {
             .context("Running DNS server")?;
 
         let secret_key = SecretKey::from_bytes(&rng.random());
-        let endpoint_info = EndpointInfo::new(secret_key.public())
+        let endpoint_info = EndpointInfo::new(secret_key.endpoint_id())
             .with_relay_url("https://relay.example".parse().unwrap());
         let signed_packet = endpoint_info.to_pkarr_signed_packet(&secret_key, 30)?;
         state
@@ -1297,7 +1297,7 @@ mod test_dns_pkarr {
             .context("DnsPkarrServer")?;
 
         let secret_key = SecretKey::from_bytes(&rng.random());
-        let endpoint_id = secret_key.public();
+        let endpoint_id = secret_key.endpoint_id();
 
         let relay_url = Some(TransportAddr::Relay(
             "https://relay.example".parse().unwrap(),

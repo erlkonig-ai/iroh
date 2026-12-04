@@ -93,17 +93,20 @@ impl EndpointAddr {
     ///
     /// This still is usable with e.g. an address lookup service to establish a connection,
     /// depending on the situation.
-    pub fn new(id: PublicKey) -> Self {
+    pub fn new(id: impl Into<EndpointId>) -> Self {
         EndpointAddr {
-            id,
+            id: id.into(),
             addrs: Default::default(),
         }
     }
 
     /// Creates a new [`EndpointAddr`] from its parts.
-    pub fn from_parts(id: PublicKey, addrs: impl IntoIterator<Item = TransportAddr>) -> Self {
+    pub fn from_parts(
+        id: impl Into<EndpointId>,
+        addrs: impl IntoIterator<Item = TransportAddr>,
+    ) -> Self {
         Self {
-            id,
+            id: id.into(),
             addrs: addrs.into_iter().collect(),
         }
     }
@@ -155,6 +158,12 @@ impl EndpointAddr {
 impl From<EndpointId> for EndpointAddr {
     fn from(endpoint_id: EndpointId) -> Self {
         EndpointAddr::new(endpoint_id)
+    }
+}
+
+impl From<PublicKey> for EndpointAddr {
+    fn from(key: PublicKey) -> Self {
+        EndpointAddr::new(key)
     }
 }
 
@@ -523,7 +532,7 @@ mod tests {
     /// The same, reached the way an attacker would: an [`EndpointAddr`] from a ticket.
     #[test]
     fn test_endpoint_addr_deserialize_arbitrary_bytes() {
-        let id = PublicKey::from_bytes(&[0; 32]).unwrap();
+        let id = EndpointId::from_bytes(&[0; 32]).unwrap();
         let addr = EndpointAddr {
             id,
             addrs: [TransportAddr::Custom(CustomAddr::from_parts(

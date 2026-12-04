@@ -1181,7 +1181,7 @@ impl Endpoint {
     /// This ID is the unique addressing information of this endpoint and other peers must know
     /// it to be able to connect to this endpoint.
     pub fn id(&self) -> EndpointId {
-        self.inner.static_config.tls_config.secret_key.public()
+        self.inner.static_config.tls_config.secret_key.endpoint_id()
     }
 
     /// Returns the current [`EndpointAddr`].
@@ -3902,7 +3902,7 @@ mod tests {
 
         info!("Connecting");
         let mut rng = ChaCha8Rng::seed_from_u64(41);
-        let ep_id = SecretKey::from_bytes(&rng.random()).public();
+        let ep_id = SecretKey::from_bytes(&rng.random()).endpoint_id();
 
         // should likely be an error that states that the
         // endpoint is closed instead:

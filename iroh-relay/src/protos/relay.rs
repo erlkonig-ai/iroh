@@ -409,7 +409,8 @@ impl RelayToClientMsg {
             FrameType::RelayToClientDatagram | FrameType::RelayToClientDatagramBatch => {
                 ensure!(content.len() >= EndpointId::LENGTH, Error::InvalidFrame);
 
-                let remote_endpoint_id = cache.key_from_slice(&content[..EndpointId::LENGTH])?;
+                let remote_endpoint_id =
+                    cache.key_from_slice(&content[..EndpointId::LENGTH])?.into();
                 let datagrams = Datagrams::from_bytes(
                     content.slice(EndpointId::LENGTH..),
                     frame_type == FrameType::RelayToClientDatagramBatch,
@@ -422,7 +423,7 @@ impl RelayToClientMsg {
             FrameType::EndpointGone => {
                 ensure!(content.len() == EndpointId::LENGTH, Error::InvalidFrame);
                 let endpoint_id = cache.key_from_slice(content.as_ref())?;
-                Self::EndpointGone(endpoint_id)
+                Self::EndpointGone(endpoint_id.into())
             }
             FrameType::Ping => {
                 ensure!(content.len() == 8, Error::InvalidFrame);
@@ -549,7 +550,7 @@ impl ClientToRelayMsg {
             FrameType::ClientToRelayDatagram | FrameType::ClientToRelayDatagramBatch => {
                 ensure!(content.len() >= EndpointId::LENGTH, Error::InvalidFrame);
 
-                let dst_endpoint_id = cache.key_from_slice(&content[..EndpointId::LENGTH])?;
+                let dst_endpoint_id = cache.key_from_slice(&content[..EndpointId::LENGTH])?.into();
                 let datagrams = Datagrams::from_bytes(
                     content.slice(EndpointId::LENGTH..),
                     frame_type == FrameType::ClientToRelayDatagramBatch,
@@ -619,7 +620,7 @@ mod tests {
                 20 69 73 20 64 6f 67 2e",
             ),
             (
-                RelayToClientMsg::EndpointGone(client_key.public()).write_to(Vec::new()),
+                RelayToClientMsg::EndpointGone(client_key.endpoint_id()).write_to(Vec::new()),
                 "08 19 7f 6b 23 e1 6c 85 32 c6 ab c8 38 fa cd 5e
                 a7 89 be 0c 76 b2 92 03 34 03 9b fa 8b 3d 36 8d
                 61",
@@ -634,7 +635,7 @@ mod tests {
             ),
             (
                 RelayToClientMsg::Datagrams {
-                    remote_endpoint_id: client_key.public(),
+                    remote_endpoint_id: client_key.endpoint_id(),
                     datagrams: Datagrams {
                         ecn: Some(noq::EcnCodepoint::Ce),
                         segment_size: NonZeroU16::new(6),
@@ -657,7 +658,7 @@ mod tests {
             ),
             (
                 RelayToClientMsg::Datagrams {
-                    remote_endpoint_id: client_key.public(),
+                    remote_endpoint_id: client_key.endpoint_id(),
                     datagrams: Datagrams {
                         ecn: Some(noq::EcnCodepoint::Ce),
                         segment_size: None,
@@ -712,7 +713,7 @@ mod tests {
             ),
             (
                 ClientToRelayMsg::Datagrams {
-                    dst_endpoint_id: client_key.public(),
+                    dst_endpoint_id: client_key.endpoint_id(),
                     datagrams: Datagrams {
                         ecn: Some(noq::EcnCodepoint::Ce),
                         segment_size: NonZeroU16::new(6),
@@ -735,7 +736,7 @@ mod tests {
             ),
             (
                 ClientToRelayMsg::Datagrams {
-                    dst_endpoint_id: client_key.public(),
+                    dst_endpoint_id: client_key.endpoint_id(),
                     datagrams: Datagrams {
                         ecn: Some(noq::EcnCodepoint::Ce),
                         segment_size: None,
@@ -793,7 +794,7 @@ mod proptests {
     }
 
     fn key() -> impl Strategy<Value = EndpointId> {
-        secret_key().prop_map(|key| key.public())
+        secret_key().prop_map(|key| key.endpoint_id())
     }
 
     fn ecn() -> impl Strategy<Value = Option<noq_proto::EcnCodepoint>> {
