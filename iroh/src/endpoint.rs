@@ -2083,7 +2083,7 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
         let (relay_map, relay_url, _guard) = run_relay_server().await?;
         let server_secret_key = SecretKey::from_bytes(&rng.random());
-        let server_peer_id = server_secret_key.public();
+        let server_peer_id = server_secret_key.endpoint_id();
 
         let qlog = QlogFileGroup::from_env("endpoint_connect_close");
 
@@ -2190,7 +2190,7 @@ mod tests {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42);
         let (relay_map, relay_url, _relay_guard) = run_relay_server().await.unwrap();
         let server_secret_key = SecretKey::from_bytes(&rng.random());
-        let server_endpoint_id = server_secret_key.public();
+        let server_endpoint_id = server_secret_key.endpoint_id();
 
         // Make sure the server is bound before having clients connect to it:
         let ep = Endpoint::builder(presets::Minimal)
@@ -3772,7 +3772,7 @@ mod tests {
         ep1.online().await;
         info!("ep1 online");
 
-        let addr = EndpointAddr::new(secret_key.public()).with_relay_url(relay_url.clone());
+        let addr = EndpointAddr::new(secret_key.endpoint_id()).with_relay_url(relay_url.clone());
 
         tokio::try_join!(
             async {

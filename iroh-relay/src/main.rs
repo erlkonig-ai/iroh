@@ -839,7 +839,9 @@ mod tests {
         assert_eq!(config.access, AccessConfig::Everyone);
 
         let mut rng = ChaCha8Rng::seed_from_u64(0);
-        let endpoint_id = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let endpoint_id = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
 
         let config = format!(
             "

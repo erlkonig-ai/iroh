@@ -281,8 +281,8 @@ pub mod protocol;
 
 pub use endpoint::{Endpoint, RelayMode};
 pub use iroh_base::{
-    EndpointAddr, EndpointId, KeyParsingError, PublicKey, RelayUrl, RelayUrlParseError, SecretKey,
-    Signature, SignatureError, TransportAddr,
+    EndpointAddr, EndpointId, IdentityScheme, KeyParsingError, PublicKey, RelayUrl,
+    RelayUrlParseError, SecretKey, Signature, SignatureError, TransportAddr,
 };
 #[cfg(not(wasm_browser))]
 pub use iroh_dns::dns;

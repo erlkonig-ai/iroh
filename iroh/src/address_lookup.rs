@@ -979,7 +979,7 @@ mod tests {
 
         // One connect to an unknown id; the socket actor will `.await` its
         // hanging `ResolveRemote` forever.
-        let offline_id = SecretKey::from_bytes(&rng.random()).public();
+        let offline_id = SecretKey::from_bytes(&rng.random()).endpoint_id();
         let _offline_connect = AbortOnDropHandle::new(tokio::spawn({
             let ep = ep_client.clone();
             async move {
@@ -1017,7 +1017,7 @@ mod tests {
             .expect("endpoint is still open")
             .add(HangingAddressLookup);
 
-        let offline_id = SecretKey::from_bytes(&rng.random()).public();
+        let offline_id = SecretKey::from_bytes(&rng.random()).endpoint_id();
         let connect_task = tokio::spawn(async move { ep.connect(offline_id, TEST_ALPN).await });
 
         // `iroh::socket::remote_map::remote_state::ACTOR_MAX_IDLE_TIMEOUT`

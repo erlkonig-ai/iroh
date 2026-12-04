@@ -299,8 +299,12 @@ mod tests {
     #[traced_test]
     async fn test_clients() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
-        let a_key = SecretKey::from_bytes(&rng.random()).endpoint_id();
-        let b_key = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let a_key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
+        let b_key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
 
         let (builder_a, mut a_rw) = test_client_builder(a_key);
 
@@ -347,8 +351,12 @@ mod tests {
     #[traced_test]
     async fn test_clients_same_endpoint_id() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
-        let a_key = SecretKey::from_bytes(&rng.random()).endpoint_id();
-        let b_key = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let a_key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
+        let b_key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
 
         let (a1_builder, mut a1_rw) = test_client_builder(a_key);
 
@@ -466,8 +474,12 @@ mod tests {
     #[traced_test]
     async fn test_peer_gone_notification() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
-        let a_key = SecretKey::from_bytes(&rng.random()).endpoint_id();
-        let b_key = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let a_key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
+        let b_key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
 
         let clients = Clients::default();
         let metrics = Arc::new(Metrics::default());

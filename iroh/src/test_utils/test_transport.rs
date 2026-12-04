@@ -656,7 +656,7 @@ mod tests {
 
         // Create address with both relay and custom
         let all_addrs = EndpointAddr::from_parts(
-            s2.public(),
+            s2.endpoint_id(),
             ep2_addr
                 .addrs
                 .iter()
@@ -681,7 +681,8 @@ mod tests {
             );
         } else {
             // Connect with relay-only address first to verify relay works
-            let relay_only_addr = EndpointAddr::from_parts(s2.public(), relay_addrs.into_iter());
+            let relay_only_addr =
+                EndpointAddr::from_parts(s2.endpoint_id(), relay_addrs.into_iter());
             eprintln!("Connecting with relay-only address: {:?}", relay_only_addr);
 
             let conn = ep1.connect(relay_only_addr, ECHO_ALPN).await?;

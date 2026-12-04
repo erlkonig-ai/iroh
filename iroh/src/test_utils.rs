@@ -419,7 +419,7 @@ pub(crate) mod pkarr_dns_state {
         }
 
         pub(crate) fn upsert(&self, signed_packet: SignedPacket) -> std::io::Result<bool> {
-            let endpoint_id = EndpointId::from(signed_packet.public_key());
+            let endpoint_id = EndpointId::from_raw(*signed_packet.public_key().as_bytes());
             let mut map = self.packets.lock().expect("poisoned");
             let updated = match map.entry(endpoint_id) {
                 hash_map::Entry::Vacant(e) => {

@@ -871,7 +871,8 @@ impl Inner {
         trace!(?authentication.mechanism, "accept: verified authentication");
 
         let request = ClientRequest::new(
-            authentication.client_key.into(),
+            // The relay protocol names clients by their raw key.
+            iroh_base::EndpointId::from_raw(*authentication.client_key.as_bytes()),
             protocol_version,
             request_parts,
         );
@@ -1314,7 +1315,7 @@ mod tests {
         key: SecretKey,
         server_url: Url,
     ) -> Result<(EndpointId, Client), ConnectError> {
-        let public_key = key.endpoint_id();
+        let public_key = iroh_base::EndpointId::from_raw(*key.public().as_bytes());
         let client = ClientBuilder::new(server_url, key, DnsResolver::new()).tls_client_config(
             CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
@@ -1498,7 +1499,7 @@ mod tests {
 
         info!("Create client A and connect it to the server.");
         let key_a = SecretKey::from_bytes(&rng.random());
-        let public_key_a = key_a.endpoint_id();
+        let public_key_a = iroh_base::EndpointId::from_raw(*key_a.public().as_bytes());
         let (client_a, rw_a) = tokio::io::duplex(10);
         let s = service.clone();
         let handler_task = tokio::spawn(async move {
@@ -1514,7 +1515,7 @@ mod tests {
 
         info!("Create client B and connect it to the server.");
         let key_b = SecretKey::from_bytes(&rng.random());
-        let public_key_b = key_b.endpoint_id();
+        let public_key_b = iroh_base::EndpointId::from_raw(*key_b.public().as_bytes());
         let (client_b, rw_b) = tokio::io::duplex(10);
         let s = service.clone();
         let handler_task = tokio::spawn(async move {
@@ -1610,7 +1611,7 @@ mod tests {
 
         info!("Create client A and connect it to the server.");
         let key_a = SecretKey::from_bytes(&rng.random());
-        let public_key_a = key_a.endpoint_id();
+        let public_key_a = iroh_base::EndpointId::from_raw(*key_a.public().as_bytes());
         let (client_a, rw_a) = tokio::io::duplex(10);
         let s = service.clone();
         let handler_task = tokio::spawn(async move {
@@ -1626,7 +1627,7 @@ mod tests {
 
         info!("Create client B and connect it to the server.");
         let key_b = SecretKey::from_bytes(&rng.random());
-        let public_key_b = key_b.endpoint_id();
+        let public_key_b = iroh_base::EndpointId::from_raw(*key_b.public().as_bytes());
         let (client_b, rw_b) = tokio::io::duplex(10);
         let s = service.clone();
         let handler_task = tokio::spawn(async move {

@@ -55,8 +55,9 @@ mod tests {
     #[test]
     fn test_snapshot() {
         let key = SecretKey::from_bytes(&[0; 32]);
+        // Encoding only: the id bytes here are the raw key, as in stock iroh.
         assert_eq!(
-            super::encode(key.endpoint_id()),
+            super::encode(iroh_base::EndpointId::from_raw(*key.public().as_bytes())),
             "7dl2ff6emqi2qol3l382krodedij45bn3nh479hqo14a32qpr8kg.iroh.invalid",
         );
     }

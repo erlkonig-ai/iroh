@@ -259,7 +259,7 @@ mod tests {
 
         let key = SecretKey::from_bytes(&[0u8; 32]);
         let addr = EndpointAddr::from_parts(
-            key.public(),
+            key.endpoint_id(),
             [TransportAddr::Relay("https://example.com".parse()?)],
         );
         let user_data = Some("foobar".parse().unwrap());
@@ -289,7 +289,7 @@ mod tests {
         let address_lookup = MemoryLookup::with_provenance("foo");
         let key = SecretKey::from_bytes(&[0u8; 32]);
         let addr = EndpointAddr::from_parts(
-            key.public(),
+            key.endpoint_id(),
             [TransportAddr::Relay("https://example.com".parse()?)],
         );
         address_lookup.add_endpoint_info(addr);

@@ -3,7 +3,7 @@
 //! This module handles a verification of a client/server certificate chain
 //! and signatures allegedly by the given certificates, or using raw public keys.
 
-use iroh_base::{PublicKey, Signature};
+use iroh_base::{EndpointId, IdentityScheme, PublicKey, Signature};
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, SignatureScheme,
     SupportedProtocolVersion,
@@ -22,6 +22,38 @@ const SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms 
     all: &[&ED25519_DALEK],
     mapping: &[(SignatureScheme::ED25519, &[&ED25519_DALEK])],
 };
+
+fn alg_id(scheme: IdentityScheme) -> webpki_types::AlgorithmIdentifier {
+    match scheme {
+        IdentityScheme::MlDsa44 => webpki_types::alg_id::ML_DSA_44,
+        _ => webpki_types::alg_id::ED25519,
+    }
+}
+
+/// The RFC 7250 raw public key (an SPKI) presented for `key` under `scheme`.
+pub(super) fn spki(scheme: IdentityScheme, key: &[u8]) -> SubjectPublicKeyInfoDer<'static> {
+    rustls::sign::public_key_to_spki(&alg_id(scheme), key)
+}
+
+/// Reads a presented raw public key as a typed key: the scheme whose exact SPKI
+/// encoding it is, and the key bytes. Anything else is `None`.
+fn typed_key(spki_der: &[u8]) -> Option<(IdentityScheme, &[u8])> {
+    IdentityScheme::ALL.into_iter().find_map(|scheme| {
+        let len = scheme.public_key_len();
+        let expected = spki(scheme, &vec![0; len]);
+        let prefix = expected.len().checked_sub(len)?;
+        (spki_der.len() == expected.len() && spki_der[..prefix] == expected[..prefix])
+            .then(|| (scheme, &spki_der[prefix..]))
+    })
+}
+
+/// The endpoint id and scheme a presented raw public key authenticates as: the
+/// handle of the typed key. The scheme comes from the key's encoding, never from
+/// the 32 id bytes.
+pub(crate) fn presented_identity(spki_der: &[u8]) -> Option<(EndpointId, IdentityScheme)> {
+    let (scheme, key) = typed_key(spki_der)?;
+    Some((scheme.endpoint_id(key).ok()?, scheme))
+}
 
 /// Implementation of the `rustls` certificate verification traits
 ///
@@ -53,22 +85,17 @@ impl ServerCertVerifier for ServerCertificateVerifier {
             ));
         }
 
-        let end_entity_as_spki = SubjectPublicKeyInfoDer::from(end_entity.as_ref());
-        let remote_public_spki = rustls::sign::public_key_to_spki(
-            &webpki_types::alg_id::ED25519,
-            remote_peer_id.as_bytes(),
-        );
-
-        // This effectively checks that the `end_entity_as_spki` bytes have the expected
-        // (constant) 12 byte prefix (consisting of the Ed25519 public key ASN.1 object
-        // identifier, some ASN.1 DER encoding bytes signaling that this is a SPKI and
-        // consists of the object identifier and a bit sequence, a zero byte indicating
-        // that the bit sequence is padded with 0 additional bits) matches, as well as
-        // the public key bytes match the `remote_peer_id` public key bytes.
-        if remote_public_spki != end_entity_as_spki {
-            return Err(rustls::Error::InvalidCertificate(
-                CertificateError::UnknownIssuer,
-            ));
+        // The presented key must be exactly one scheme's raw public key, and its
+        // handle must be the id we dialed. The dialed bytes are never read as a key:
+        // the same 32 bytes can be one key's handle and another key's Ed25519 point.
+        // Possession of the key is then shown by CertificateVerify.
+        match presented_identity(end_entity.as_ref()) {
+            Some((presented_id, _)) if presented_id == remote_peer_id => {}
+            _ => {
+                return Err(rustls::Error::InvalidCertificate(
+                    CertificateError::UnknownIssuer,
+                ));
+            }
         }
 
         Ok(ServerCertVerified::assertion())
@@ -124,7 +151,7 @@ impl ClientCertVerifier for ClientCertificateVerifier {
 
     fn verify_client_cert(
         &self,
-        _end_entity: &Certificate,
+        end_entity: &Certificate,
         intermediates: &[Certificate],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
@@ -134,8 +161,13 @@ impl ClientCertVerifier for ClientCertificateVerifier {
             ));
         }
 
-        // Beyond checking for no intermediates, we don't check the client certificate.
-        // The actual signatures are already verified - this ensures authentication.
+        // Any client may connect, but only with a typed key we can name it by: its
+        // id is the handle of that key. CertificateVerify proves possession.
+        if presented_identity(end_entity.as_ref()).is_none() {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ));
+        }
 
         Ok(ClientCertVerified::assertion())
     }

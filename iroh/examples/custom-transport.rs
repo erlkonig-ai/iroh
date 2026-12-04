@@ -148,7 +148,7 @@ async fn main() -> Result<()> {
     // Note: The test network's discovery is very fast (in-memory), so the custom
     // transport address is available immediately and wins before IP discovery runs.
     println!("Connecting to: {:?}", s2.public());
-    let conn = ep1.connect(s2.public(), ALPN).await?;
+    let conn = ep1.connect(s2.endpoint_id(), ALPN).await?;
 
     // Helper to print paths and verify test transport is selected
     let verify_test_transport = |label: &str| {

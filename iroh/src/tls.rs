@@ -18,6 +18,8 @@ pub(crate) mod name;
 mod resolver;
 mod verifier;
 
+pub(crate) use self::verifier::presented_identity;
+
 #[allow(deprecated)] // Re-export of backwards-compatibility item
 pub use iroh_relay::tls::CaRootsConfig;
 pub use iroh_relay::tls::CaTlsConfig;

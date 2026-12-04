@@ -631,7 +631,9 @@ mod tests {
         let (send_queue_s, send_queue_r) = mpsc::channel(10);
         let (message_s, message_r) = mpsc::channel(10);
 
-        let endpoint_id = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let endpoint_id = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
         let (io, io_rw) = tokio::io::duplex(1024);
         let mut io_rw = Conn::test(io_rw, Default::default());
         let stream = RelayedStream::test(io);
@@ -704,7 +706,9 @@ mod tests {
         let frame = recv_frame(FrameType::Pong, &mut io_rw).await?;
         assert_eq!(frame, RelayToClientMsg::Pong(*data));
 
-        let target = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let target = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
 
         // send packet
         println!("  send packet");
@@ -738,8 +742,12 @@ mod tests {
     #[traced_test]
     async fn test_client_v1_protocol() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42u64);
-        let a_key = SecretKey::from_bytes(&rng.random()).endpoint_id();
-        let b_key = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let a_key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
+        let b_key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
 
         let (builder_a, mut a_rw) = test_client_builder(a_key, ProtocolVersion::V1);
 
@@ -767,8 +775,12 @@ mod tests {
     #[traced_test]
     async fn test_client_v2_protocol() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42u64);
-        let a_key = SecretKey::from_bytes(&rng.random()).endpoint_id();
-        let b_key = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let a_key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
+        let b_key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
 
         let (builder_a, mut a_rw) = test_client_builder(a_key, ProtocolVersion::V2);
 
@@ -797,7 +809,9 @@ mod tests {
     #[traced_test]
     async fn test_duplicate_endpoint_v1_receives_v1health() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42u64);
-        let key = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
 
         let (builder_first, mut first_rw) = test_client_builder(key, ProtocolVersion::V1);
 
@@ -825,7 +839,9 @@ mod tests {
     #[traced_test]
     async fn test_duplicate_endpoint_v2_receives_health() -> Result {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42u64);
-        let key = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
 
         let (builder_first, mut first_rw) = test_client_builder(key, ProtocolVersion::V2);
 
@@ -864,7 +880,9 @@ mod tests {
 
         // Prepare a frame to send, assert its size.
         let data = Datagrams::from(b"hello world!!!!!");
-        let target = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let target = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
         let frame = ClientToRelayMsg::Datagrams {
             dst_endpoint_id: target,
             datagrams: data.clone(),
@@ -913,8 +931,12 @@ mod tests {
         const LIMIT: u32 = 50;
 
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
-        let key = SecretKey::from_bytes(&rng.random()).endpoint_id();
-        let target = SecretKey::from_bytes(&rng.random()).endpoint_id();
+        let key = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
+        let target = iroh_base::EndpointId::from_raw(
+            *SecretKey::from_bytes(&rng.random()).public().as_bytes(),
+        );
 
         let (server_io, client_io) = tokio::io::duplex(4096);
         // Rate limiter allowing LIMIT bytes/s with a burst size below a single frame.

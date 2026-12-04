@@ -12,7 +12,7 @@ use data_encoding::HEXLOWER;
 use n0_error::stack_error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::{EndpointId, PublicKey, RelayUrl};
+use crate::{EndpointId, RelayUrl};
 
 /// Network-level addressing information for an iroh endpoint.
 ///
@@ -158,12 +158,6 @@ impl EndpointAddr {
 impl From<EndpointId> for EndpointAddr {
     fn from(endpoint_id: EndpointId) -> Self {
         EndpointAddr::new(endpoint_id)
-    }
-}
-
-impl From<PublicKey> for EndpointAddr {
-    fn from(key: PublicKey) -> Self {
-        EndpointAddr::new(key)
     }
 }
 

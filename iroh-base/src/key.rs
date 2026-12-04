@@ -57,16 +57,17 @@ impl Ord for PublicKey {
 
 /// The identifier for an endpoint in the (iroh) network.
 ///
-/// An opaque 32-byte identifier. For an endpoint with an Ed25519 identity it is the
-/// endpoint's Ed25519 [`PublicKey`], exactly as in stock iroh, so ids, relay frames,
-/// discovery records and the TLS server name are unchanged for such endpoints. For an
-/// endpoint with another identity scheme it is the 32-byte handle of that scheme's
-/// public key, and it need not be a valid Ed25519 point.
+/// An opaque 32-byte endpoint identifier: the handle of the endpoint's typed public key.
 ///
-/// Because the bytes alone do not say which scheme produced them, an `EndpointId` is
-/// never interpreted as a key by itself: authentication derives the id from a presented,
-/// typed public key and compares. [`EndpointId::as_public_key`] exists only for the
-/// Ed25519-only paths (relay handshake, pkarr), which must know the id is Ed25519.
+/// For every identity scheme the id is BLAKE3 over the scheme's 16-byte id followed by
+/// the canonical public key ([`IdentityScheme::key_handle`]), the same handle that names
+/// the key's owner in TribleSpace records. An Ed25519 endpoint's id is therefore *not*
+/// its raw Ed25519 key, unlike stock iroh.
+///
+/// The bytes do not say which scheme produced them and are never interpreted as a key:
+/// authentication hashes a presented, typed public key and compares.
+///
+/// [`IdentityScheme::key_handle`]: crate::IdentityScheme::key_handle
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct EndpointId([u8; 32]);
@@ -93,11 +94,12 @@ impl EndpointId {
         Ok(Self(*bytes))
     }
 
-    /// Interpret this id as an Ed25519 public key.
+    /// Reads these 32 bytes as an Ed25519 point.
     ///
-    /// Only for paths that know the endpoint's identity is Ed25519 (the relay
-    /// handshake and pkarr). Succeeding says nothing about the scheme: a handle of
-    /// another scheme's key can also happen to be a valid Ed25519 point.
+    /// Only for raw-key protocols carried over from stock iroh (the relay protocol,
+    /// pkarr records), which name an endpoint by its raw Ed25519 key. A fork endpoint's
+    /// id is a handle, never its raw key, so this does not recover an endpoint's key;
+    /// a handle can also happen to be a valid point.
     pub fn as_public_key(&self) -> Result<PublicKey, KeyParsingError> {
         PublicKey::from_bytes(&self.0)
     }
@@ -123,18 +125,6 @@ impl EndpointId {
             .decode(s.as_bytes())
             .map_err(|_| e!(KeyParsingError::FailedToDecodeBase32))?;
         Self::try_from(bytes.as_slice())
-    }
-}
-
-impl From<PublicKey> for EndpointId {
-    fn from(key: PublicKey) -> Self {
-        Self(*key.as_bytes())
-    }
-}
-
-impl From<&PublicKey> for EndpointId {
-    fn from(key: &PublicKey) -> Self {
-        Self(*key.as_bytes())
     }
 }
 
@@ -461,11 +451,10 @@ impl SecretKey {
         PublicKey(CompressedEdwardsY(key))
     }
 
-    /// The [`EndpointId`] of an endpoint using this [`SecretKey`] as its identity.
-    ///
-    /// This is the one place the endpoint id of an Ed25519 identity is derived.
+    /// The [`EndpointId`] of an endpoint using this [`SecretKey`] as its identity: the
+    /// handle of the Ed25519 public key, not the key itself.
     pub fn endpoint_id(&self) -> EndpointId {
-        EndpointId::from(self.public())
+        EndpointId::from_raw(crate::IdentityScheme::Ed25519.key_handle(self.public().as_bytes()))
     }
 
     /// Generate a new [`SecretKey`] with a randomness generator.
@@ -746,10 +735,11 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_id_wire_format_matches_public_key() {
+    fn endpoint_id_encodings_match_public_key_encodings() {
+        // Same bytes, same encodings: only what the bytes mean changed.
         let key = SecretKey::from_bytes(&[7; 32]);
-        let id = key.endpoint_id();
         let public = key.public();
+        let id = EndpointId::from_raw(*public.as_bytes());
         assert_eq!(
             postcard::to_stdvec(&id).unwrap(),
             postcard::to_stdvec(&public).unwrap()
@@ -769,6 +759,19 @@ mod tests {
         let back: EndpointId =
             postcard::from_bytes(&postcard::to_stdvec(&opaque).unwrap()).unwrap();
         assert_eq!(back, opaque);
+    }
+
+    #[test]
+    fn ed25519_endpoint_id_is_the_key_handle_not_the_key() {
+        let key = SecretKey::from_bytes(&[7; 32]);
+        let id = key.endpoint_id();
+        assert_ne!(id.as_bytes(), key.public().as_bytes());
+        assert_eq!(
+            id,
+            crate::IdentityScheme::Ed25519
+                .endpoint_id(key.public().as_bytes())
+                .unwrap()
+        );
     }
 
     #[test]

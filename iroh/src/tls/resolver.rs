@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
-use iroh_base::SecretKey;
+use iroh_base::{EndpointId, SecretKey};
 use webpki_types::CertificateDer;
 
 #[derive(Debug)]
 pub(super) struct ResolveRawPublicKeyCert {
     key: Arc<rustls::sign::CertifiedKey>,
+    /// Our own id; as a server we answer only to a client that names it.
+    endpoint_id: EndpointId,
 }
 
 impl ResolveRawPublicKeyCert {
@@ -19,7 +21,10 @@ impl ResolveRawPublicKeyCert {
 
         let key = Arc::new(certified_key);
 
-        Self { key }
+        Self {
+            key,
+            endpoint_id: secret_key.endpoint_id(),
+        }
     }
 }
 
@@ -44,8 +49,16 @@ impl rustls::client::ResolvesClientCert for ResolveRawPublicKeyCert {
 impl rustls::server::ResolvesServerCert for ResolveRawPublicKeyCert {
     fn resolve(
         &self,
-        _client_hello: rustls::server::ClientHello<'_>,
+        client_hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        // A client names the id it dials in the server name. Answer only to our own
+        // id, so a client that dials us by anything else (e.g. a stock client using
+        // our raw key) is refused here instead of reaching us under another name.
+        let named = client_hello.server_name().and_then(super::name::decode);
+        if named != Some(self.endpoint_id) {
+            tracing::debug!(?named, "refusing TLS: server name is not our endpoint id");
+            return None;
+        }
         Some(Arc::clone(&self.key))
     }
 

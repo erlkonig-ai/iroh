@@ -25,9 +25,8 @@ use std::{
     task::Poll,
 };
 
-use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use futures_util::{FutureExt, future::Shared};
-use iroh_base::{EndpointId, RelayUrl};
+use iroh_base::{EndpointId, IdentityScheme, RelayUrl};
 use n0_error::{e, stack_error};
 use n0_future::{TryFutureExt, future::Boxed as BoxFuture, time::Duration};
 use noq::WeakConnectionHandle as NoqWeakConnectionHandle;
@@ -361,9 +360,13 @@ fn conn_from_noq_conn(
 }
 
 fn static_info_from_conn(conn: &noq::Connection) -> Result<StaticInfo, AuthenticationError> {
-    let endpoint_id = remote_id_from_noq_conn(conn)?;
+    let (endpoint_id, scheme) = remote_identity_from_noq_conn(conn)?;
     let alpn = alpn_from_noq_conn(conn).ok_or_else(|| e!(AuthenticationError::NoAlpn))?;
-    Ok(StaticInfo { endpoint_id, alpn })
+    Ok(StaticInfo {
+        endpoint_id,
+        scheme,
+        alpn,
+    })
 }
 
 /// Returns the [`EndpointId`] from the peer's TLS certificate.
@@ -375,6 +378,14 @@ fn static_info_from_conn(conn: &noq::Connection) -> Result<StaticInfo, Authentic
 ///
 /// [`PublicKey`]: iroh_base::PublicKey
 fn remote_id_from_noq_conn(conn: &noq::Connection) -> Result<EndpointId, RemoteEndpointIdError> {
+    remote_identity_from_noq_conn(conn).map(|(id, _)| id)
+}
+
+/// The remote's endpoint id and identity scheme, from the typed raw public key it
+/// presented in the TLS handshake: the id is the handle of that key.
+fn remote_identity_from_noq_conn(
+    conn: &noq::Connection,
+) -> Result<(EndpointId, IdentityScheme), RemoteEndpointIdError> {
     let data = conn.peer_identity();
     match data {
         None => {
@@ -390,14 +401,7 @@ fn remote_id_from_noq_conn(conn: &noq::Connection) -> Result<EndpointId, RemoteE
                     );
                     return Err(RemoteEndpointIdError::new());
                 }
-
-                let peer_id: EndpointId = iroh_base::PublicKey::from_verifying_key(
-                    VerifyingKey::from_public_key_der(&certs[0])
-                        .map_err(|_| RemoteEndpointIdError::new())?,
-                )
-                .into();
-
-                Ok(peer_id)
+                crate::tls::presented_identity(&certs[0]).ok_or_else(RemoteEndpointIdError::new)
             }
             Err(err) => {
                 warn!("invalid peer certificate: {:?}", err);
@@ -752,6 +756,7 @@ pub struct HandshakeCompletedData {
 #[derive(Debug, Clone)]
 struct StaticInfo {
     endpoint_id: EndpointId,
+    scheme: IdentityScheme,
     alpn: Vec<u8>,
 }
 
@@ -1127,6 +1132,14 @@ impl Connection<HandshakeCompleted> {
     /// [`PublicKey`]: iroh_base::PublicKey
     pub fn remote_id(&self) -> EndpointId {
         self.data.info.endpoint_id
+    }
+
+    /// The identity scheme of the key the remote authenticated with.
+    ///
+    /// Its [`Self::remote_id`] is the handle of that key, so the id already commits to
+    /// the scheme; this names it.
+    pub fn remote_scheme(&self) -> IdentityScheme {
+        self.data.info.scheme
     }
 
     /// Returns the currently open network paths for this connection.
