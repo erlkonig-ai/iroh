@@ -132,6 +132,21 @@ mod tests {
         );
     }
 
+    /// The Ed25519 key from seed `[7; 32]` (the key triblespace-core's
+    /// `ed25519_key_blob_bytes_are_pinned` uses). Its handle was computed by
+    /// triblespace-core 0a1e137d, `Signer::Ed25519(..).public_key().get_handle()`,
+    /// in the slice 1 test crate (`handles.rs`), which also checks equality live.
+    #[test]
+    fn ed25519_known_answer() {
+        let key = crate::SecretKey::from_bytes(&[7; 32]);
+        let handle = IdentityScheme::Ed25519.key_handle(key.public().as_bytes());
+        assert_eq!(
+            data_encoding::HEXUPPER.encode(&handle),
+            "DEC4DF7D5D392280EC46DB6F1C637F3608C8A70DA7176CDAE5DF3C80E450FC78"
+        );
+        assert_eq!(key.endpoint_id().as_bytes(), &handle);
+    }
+
     #[test]
     fn handle_commits_to_the_scheme() {
         let key = [7u8; 32];
