@@ -6,6 +6,7 @@ members = [
   "iroh",
   "iroh/bench",
   "iroh-relay",
+  "iroh-mdns-address-lookup",
 ]
 resolver = "2"
 

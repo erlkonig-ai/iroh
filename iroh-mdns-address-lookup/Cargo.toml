@@ -22,8 +22,8 @@ workspace = true
 data-encoding = "2.10"
 derive_more = { version = "2.1", features = ["debug"] }
 futures-util = "0.3"
-iroh = "1.0.0"
-iroh-base = { version = "1.0.0", default-features = false, features = ["key"] }
+iroh = { path = "../iroh" }
+iroh-base = { path = "../iroh-base", default-features = false, features = ["key"] }
 n0-error = "1.0.0"
 n0-future = "0.3.2"
 n0-watcher = "1"

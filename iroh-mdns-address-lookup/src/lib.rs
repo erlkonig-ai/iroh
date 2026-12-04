@@ -53,9 +53,15 @@
 //!
 //! [`AddrFilter`]: iroh::address_lookup::AddrFilter
 //! [`RelayUrl`]: iroh_base::RelayUrl
+//!
+//! ## Key handles (endpoint-identity fork)
+//!
+//! Endpoint ids are opaque 32-byte key handles, not Ed25519 points. A discovered
+//! name is parsed as an [`EndpointId`], not as a public key, so a handle that is
+//! not a curve point (any ML-DSA-44 handle, and most Ed25519 handles) is found.
 use std::{
     collections::{BTreeSet, HashMap},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
     sync::Arc,
 };
@@ -67,7 +73,7 @@ use iroh::{
         EndpointInfo, Error as AddressLookupError, Item as AddressLookupItem,
     },
 };
-use iroh_base::{EndpointId, PublicKey};
+use iroh_base::EndpointId;
 use n0_future::{
     Stream,
     boxed::BoxStream,
@@ -162,6 +168,7 @@ pub struct MdnsAddressLookupBuilder {
     advertise: bool,
     service_name: String,
     filter: AddrFilter,
+    multicast_interfaces_v4: Vec<Ipv4Addr>,
 }
 
 impl MdnsAddressLookupBuilder {
@@ -171,6 +178,7 @@ impl MdnsAddressLookupBuilder {
             advertise: true,
             service_name: N0_SERVICE_NAME.to_string(),
             filter: AddrFilter::default(),
+            multicast_interfaces_v4: Vec::new(),
         }
     }
 
@@ -195,6 +203,16 @@ impl MdnsAddressLookupBuilder {
         self
     }
 
+    /// Restricts mDNS to IPv4 and sends it only on these local interface addresses.
+    ///
+    /// The default (empty) uses both IP families and the default interfaces. With
+    /// `[127.0.0.1]`, discovery stays on the loopback interface, which is how
+    /// tests run it without touching the network.
+    pub fn multicast_interfaces_v4(mut self, interfaces: Vec<Ipv4Addr>) -> Self {
+        self.multicast_interfaces_v4 = interfaces;
+        self
+    }
+
     /// Sets a filter to control which addresses are published by this service.
     pub fn addr_filter(mut self, filter: AddrFilter) -> Self {
         self.filter = filter;
@@ -212,7 +230,13 @@ impl MdnsAddressLookupBuilder {
         self,
         endpoint_id: EndpointId,
     ) -> Result<MdnsAddressLookup, AddressLookupBuilderError> {
-        MdnsAddressLookup::new(endpoint_id, self.advertise, self.service_name, self.filter)
+        MdnsAddressLookup::new(
+            endpoint_id,
+            self.advertise,
+            self.service_name,
+            self.filter,
+            self.multicast_interfaces_v4,
+        )
     }
 }
 
@@ -271,6 +295,7 @@ impl MdnsAddressLookup {
         advertise: bool,
         service_name: String,
         filter: AddrFilter,
+        multicast_interfaces_v4: Vec<Ipv4Addr>,
     ) -> Result<Self, AddressLookupBuilderError> {
         debug!("Creating new Mdns service");
         let (send, mut recv) = mpsc::channel(64);
@@ -282,17 +307,18 @@ impl MdnsAddressLookup {
             task_sender.clone(),
             BTreeSet::new(),
             service_name,
+            multicast_interfaces_v4,
             &rt,
         )?;
 
         let local_addrs: Watchable<Option<EndpointData>> = Watchable::default();
         let mut addrs_change = local_addrs.watch();
         let address_lookup_fut = async move {
-            let mut endpoint_addrs: HashMap<PublicKey, Peer> = HashMap::default();
+            let mut endpoint_addrs: HashMap<EndpointId, Peer> = HashMap::default();
             let mut subscribers = Subscribers::new();
             let mut last_id = 0;
             let mut senders: HashMap<
-                PublicKey,
+                EndpointId,
                 HashMap<usize, mpsc::Sender<Result<AddressLookupItem, AddressLookupError>>>,
             > = HashMap::default();
             let mut timeouts = JoinSet::new();
@@ -344,7 +370,7 @@ impl MdnsAddressLookup {
                             "Mdns Message::Discovered"
                         );
                         let discovered_endpoint_id =
-                            match PublicKey::from_str(&discovered_endpoint_id) {
+                            match EndpointId::from_str(&discovered_endpoint_id) {
                                 Ok(endpoint_id) => endpoint_id,
                                 Err(e) => {
                                     warn!(
@@ -470,11 +496,12 @@ impl MdnsAddressLookup {
     }
 
     fn spawn_discoverer(
-        endpoint_id: PublicKey,
+        endpoint_id: EndpointId,
         advertise: bool,
         sender: mpsc::Sender<Message>,
         socketaddrs: BTreeSet<SocketAddr>,
         service_name: String,
+        multicast_interfaces_v4: Vec<Ipv4Addr>,
         rt: &tokio::runtime::Handle,
     ) -> Result<DropGuard, AddressLookupBuilderError> {
         let spawn_rt = rt.clone();
@@ -497,6 +524,13 @@ impl MdnsAddressLookup {
         let mut discoverer = Discoverer::new_interactive(service_name, endpoint_id_str)
             .with_callback(callback)
             .with_ip_class(IpClass::Auto);
+        if !multicast_interfaces_v4.is_empty() {
+            // Only the listed IPv4 interfaces: no IPv6 socket, and sends go out on
+            // the per-interface sockets only.
+            discoverer = discoverer
+                .with_ip_class(IpClass::V4Only)
+                .with_multicast_interfaces_v4(multicast_interfaces_v4);
+        }
         if advertise {
             let addrs = MdnsAddressLookup::socketaddrs_to_addrs(socketaddrs.iter());
             for addr in addrs {
@@ -673,6 +707,48 @@ mod tests {
             Ok(())
         }
 
+        /// A handle that is not an Ed25519 point (as every ML-DSA-44 handle is,
+        /// almost surely) is discovered under itself. Stock parses discovered
+        /// names as public keys and drops such a name. Runs on loopback only.
+        #[tokio::test]
+        #[traced_test]
+        async fn mdns_finds_a_handle_that_is_not_a_curve_point() -> Result {
+            let handle = (0u8..=255)
+                .map(|i| EndpointId::from_raw([i; 32]))
+                .find(|id| iroh_base::PublicKey::from_bytes(id.as_bytes()).is_err())
+                .expect("some constant byte string is not a point");
+            let service = "fork-handle-test";
+            let loopback = vec![Ipv4Addr::LOCALHOST];
+            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7u64);
+            let listener = MdnsAddressLookup::builder()
+                .advertise(false)
+                .service_name(service)
+                .multicast_interfaces_v4(loopback.clone())
+                .build(SecretKey::from_bytes(&rng.random()).endpoint_id())?;
+            let advertiser = MdnsAddressLookup::builder()
+                .service_name(service)
+                .multicast_interfaces_v4(loopback)
+                .build(handle)?;
+            let mut events = listener.subscribe().await.filter(|event| {
+                matches!(event, DiscoveryEvent::Discovered { endpoint_info, .. }
+                    if endpoint_info.endpoint_id == handle)
+            });
+            let endpoint_data =
+                EndpointData::from_iter([TransportAddr::Ip("127.0.0.1:11111".parse().unwrap())]);
+            advertiser.publish(&endpoint_data);
+            let DiscoveryEvent::Discovered { endpoint_info, .. } =
+                tokio::time::timeout(Duration::from_secs(5), events.next())
+                    .await
+                    .std_context("timeout")?
+                    .unwrap()
+            else {
+                panic!("Received unexpected discovery event");
+            };
+            assert_eq!(endpoint_info.endpoint_id, handle);
+            assert_eq!(endpoint_info.data, endpoint_data);
+            Ok(())
+        }
+
         #[tokio::test]
         #[traced_test]
         async fn mdns_publish_expire() -> Result {
@@ -820,19 +896,19 @@ mod tests {
 
             // Create an Address Lookupusing the default
             // service name
-            let id_a = SecretKey::from_bytes(&rng.random()).public();
+            let id_a = SecretKey::from_bytes(&rng.random()).endpoint_id();
             let address_lookup_a = MdnsAddressLookup::builder().build(id_a)?;
 
             // Create a Address Lookupusing a custom
             // service name
-            let id_b = SecretKey::from_bytes(&rng.random()).public();
+            let id_b = SecretKey::from_bytes(&rng.random()).endpoint_id();
             let address_lookup_b = MdnsAddressLookup::builder()
                 .service_name("different.name")
                 .build(id_b)?;
 
             // Create an Address Lookupusing the same
             // custom service name
-            let id_c = SecretKey::from_bytes(&rng.random()).public();
+            let id_c = SecretKey::from_bytes(&rng.random()).endpoint_id();
             let address_lookup_c = MdnsAddressLookup::builder()
                 .service_name("different.name")
                 .build(id_c)?;
@@ -921,8 +997,8 @@ mod tests {
         fn make_address_lookup<R: CryptoRng + ?Sized>(
             rng: &mut R,
             advertise: bool,
-        ) -> Result<(PublicKey, MdnsAddressLookup)> {
-            let endpoint_id = SecretKey::from_bytes(&rng.random()).public();
+        ) -> Result<(EndpointId, MdnsAddressLookup)> {
+            let endpoint_id = SecretKey::from_bytes(&rng.random()).endpoint_id();
             Ok((
                 endpoint_id,
                 MdnsAddressLookup::builder()
