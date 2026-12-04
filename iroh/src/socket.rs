@@ -862,6 +862,16 @@ pub enum BindError {
     },
     #[error("Missing or incompatible rustls crypto provider configured")]
     InvalidCryptoProvider,
+    /// Relay transports are refused in this fork.
+    ///
+    /// The relay protocol authenticates and routes endpoints by their raw Ed25519
+    /// key, while endpoint ids here are key handles. Bind with
+    /// [`RelayMode::Disabled`](crate::RelayMode::Disabled) until the relay protocol
+    /// carries handles.
+    #[error(
+        "relay transports are not supported: relays name endpoints by raw Ed25519 key, but endpoint ids are key handles"
+    )]
+    RelayUnsupported,
     #[error("Error constructing TLS configuration")]
     TlsConfigError {
         #[error(from)]

@@ -223,6 +223,13 @@ impl Builder {
 
     /// Binds the endpoint.
     pub async fn bind(self) -> Result<Endpoint, BindError> {
+        if self
+            .transports
+            .iter()
+            .any(|t| matches!(t, TransportConfig::Relay { .. }))
+        {
+            return Err(e!(BindError::RelayUnsupported));
+        }
         let secret_key = self.secret_key.unwrap_or_else(SecretKey::generate);
 
         let crypto_provider = self

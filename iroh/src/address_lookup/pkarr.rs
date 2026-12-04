@@ -236,17 +236,31 @@ impl PkarrPublisherBuilder {
     }
 }
 
+/// Publishing is refused in this fork: a pkarr record is named by, and signed with,
+/// the raw Ed25519 key, while endpoint ids here are key handles, so a record could
+/// not be found under the id it is for.
+#[derive(Debug, Clone, Copy)]
+pub struct PkarrPublishingUnsupported;
+
+impl std::fmt::Display for PkarrPublishingUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "pkarr publishing is not supported: pkarr names endpoints by raw Ed25519 key, but endpoint ids are key handles",
+        )
+    }
+}
+
+impl std::error::Error for PkarrPublishingUnsupported {}
+
 impl AddressLookupBuilder for PkarrPublisherBuilder {
     fn into_address_lookup(
-        mut self,
-        endpoint: &Endpoint,
+        self,
+        _endpoint: &Endpoint,
     ) -> Result<impl AddressLookup, AddressLookupBuilderError> {
-        #[cfg(not(wasm_browser))]
-        if self.dns_resolver.is_none() {
-            self.dns_resolver = Some(endpoint.dns_resolver()?.clone());
-        }
-        let tls_config = endpoint.tls_config().clone();
-        Ok(self.build(endpoint.secret_key().clone(), tls_config))
+        Err::<PkarrPublisher, _>(AddressLookupBuilderError::from_err(
+            "pkarr",
+            PkarrPublishingUnsupported,
+        ))
     }
 }
 
