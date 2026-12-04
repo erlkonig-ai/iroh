@@ -38,7 +38,10 @@
 //! retention are forgotten (at most once a minute), and when the file grows past
 //! [`COMPACT_FACTOR`] times the bytes it would have after a rewrite, plus
 //! [`COMPACT_SLACK`], it is rewritten. So the file, and the work of reading it at a
-//! start, stays within that bound of the newest statements held.
+//! start, stays within that bound of the newest statements held. A rewrite goes to a
+//! new file that is synced and renamed into place; until the directory holding it has
+//! been synced as well, nothing more is appended (a crash could bring back the old
+//! file), and a start whose rewrite cannot be synced fails.
 //!
 //! The records are the statements' own bytes, each prefixed by its length (the framing
 //! of [`encode_response`]). Every record is signed by its endpoint's key and is checked
@@ -182,6 +185,9 @@ struct Writer {
     /// An append failed and the file could not be cut back to `durable` yet. Nothing is
     /// appended until it has been.
     torn: bool,
+    /// A rewrite renamed a new file into place and the directory has not been synced
+    /// since: a crash could bring back the old file. Nothing is appended until it has.
+    dir_unsynced: bool,
 }
 
 impl fmt::Debug for Writer {
@@ -191,6 +197,7 @@ impl fmt::Debug for Writer {
             .field("open", &self.journal.is_some())
             .field("durable", &self.durable)
             .field("torn", &self.torn)
+            .field("dir_unsynced", &self.dir_unsynced)
             .finish()
     }
 }
@@ -279,6 +286,7 @@ impl Directory {
                 open: open_journal,
                 durable,
                 torn: false,
+                dir_unsynced: false,
             });
             debug!(
                 path = %path.display(),
@@ -526,10 +534,9 @@ impl State {
                         None
                     }
                 };
-                if let (Some(journal), Some(dir)) = (&mut writer.journal, parent_dir(&writer.path))
-                    && let Err(err) = journal.sync_dir(dir)
-                {
-                    warn!(path = %writer.path.display(), "state directory not synced after a rewrite: {err}");
+                writer.dir_unsynced = true;
+                if let Err(err) = writer.sync_dir() {
+                    warn!(path = %writer.path.display(), "state directory not synced after a rewrite, nothing more is written until it is: {err}");
                 }
                 debug!(
                     from = writer.durable,
@@ -551,6 +558,9 @@ impl Writer {
     /// Appends one record and syncs it. On failure the file is cut back to where it
     /// was, so that nothing is ever written behind a partial record.
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.dir_unsynced {
+            self.sync_dir()?;
+        }
         if self.torn {
             self.cut_back()?;
         }
@@ -576,6 +586,18 @@ impl Writer {
                 Err(err)
             }
         }
+    }
+
+    /// Syncs the directory the file is named in, so that the last rewrite's rename holds.
+    fn sync_dir(&mut self) -> io::Result<()> {
+        let Some(journal) = &mut self.journal else {
+            return Err(io::Error::other("the state file is not open"));
+        };
+        if let Some(dir) = parent_dir(&self.path) {
+            journal.sync_dir(dir)?;
+        }
+        self.dir_unsynced = false;
+        Ok(())
     }
 
     /// Cuts the file back to the end of the last synced record, and syncs that.
