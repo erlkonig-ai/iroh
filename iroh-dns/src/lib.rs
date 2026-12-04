@@ -5,6 +5,8 @@
 #![deny(missing_docs, rustdoc::broken_intra_doc_links, unreachable_pub)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+#[cfg(feature = "address-statement")]
+pub mod address_statement;
 mod attrs;
 #[cfg(not(wasm_browser))]
 pub mod dns;

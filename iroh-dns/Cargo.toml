@@ -37,6 +37,8 @@ cfg_aliases = "0.2.2"
 default = []
 tls-ring = ["rustls/ring", "n0-dns-resolver/tls-ring"]
 tls-aws-lc-rs = ["rustls/aws-lc-rs", "n0-dns-resolver/tls-aws-lc-rs"]
+# Signed address statements for endpoints whose id is a key handle (needs ML-DSA-44).
+address-statement = ["iroh-base/ml-dsa"]
 
 [dev-dependencies]
 n0-tracing-test = "0.3"
