@@ -482,20 +482,34 @@ fn compact<'a>(path: &Path, records: impl Iterator<Item = &'a Vec<u8>>) -> io::R
 
 #[cfg(test)]
 mod tests {
+    use iroh_base::{Identity, MlDsa44SecretKey, TransportAddr};
+    use iroh_dns::endpoint_info::EndpointData;
+
     use super::*;
 
-    #[test]
-    fn a_torn_tail_is_dropped_and_the_rest_read() {
+    const MINUTE: u64 = 60 * 1_000_000;
+
+    fn temp_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "iroh-relay-torn-{}-{}",
+            "iroh-relay-{name}-{}-{}",
             std::process::id(),
             rand::random::<u64>()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("statements");
+        dir.join("statements")
+    }
+
+    fn frame(file: &mut File, bytes: &[u8]) {
+        file.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn a_torn_tail_is_dropped_and_the_rest_read() {
+        let path = temp_path("torn");
         let mut file = File::create(&path).unwrap();
-        append(&mut file, b"first").unwrap();
-        append(&mut file, b"second").unwrap();
+        frame(&mut file, b"first");
+        frame(&mut file, b"second");
         file.write_all(&100u32.to_be_bytes()).unwrap();
         file.write_all(b"torn").unwrap();
         drop(file);
@@ -503,6 +517,331 @@ mod tests {
             read_records(&path).unwrap(),
             vec![b"first".to_vec(), b"second".to_vec()]
         );
-        assert!(read_records(&dir.join("absent")).unwrap().is_empty());
+        assert!(read_records(&path.with_file_name("absent")).unwrap().is_empty());
+    }
+
+    /// What the next operations on a [`Faulty`] file do.
+    #[derive(Debug, Default)]
+    struct Faults {
+        /// Accept this many more bytes, then fail every write (a full disk): a record
+        /// longer than that is written in part.
+        write_budget: Option<usize>,
+        /// Fail this many syncs.
+        failing_syncs: usize,
+        /// Fail this many `set_len`s.
+        failing_set_lens: usize,
+    }
+
+    /// The real state file, failing as its [`Faults`] say.
+    #[derive(Debug)]
+    struct Faulty {
+        file: File,
+        faults: Arc<Mutex<Faults>>,
+    }
+
+    impl Write for Faulty {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut faults = self.faults.lock().unwrap();
+            match &mut faults.write_budget {
+                None => self.file.write(buf),
+                Some(0) => Err(io::Error::other("injected: no space left")),
+                Some(budget) => {
+                    let n = self.file.write(&buf[..buf.len().min(*budget)])?;
+                    *budget -= n;
+                    Ok(n)
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl Journal for Faulty {
+        fn sync_data(&mut self) -> io::Result<()> {
+            let mut faults = self.faults.lock().unwrap();
+            if faults.failing_syncs > 0 {
+                faults.failing_syncs -= 1;
+                return Err(io::Error::other("injected: sync failed"));
+            }
+            self.file.sync_data()
+        }
+
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            let mut faults = self.faults.lock().unwrap();
+            if faults.failing_set_lens > 0 {
+                faults.failing_set_lens -= 1;
+                return Err(io::Error::other("injected: set_len failed"));
+            }
+            self.file.set_len(len)
+        }
+    }
+
+    fn config(path: &Path) -> DirectoryConfig {
+        DirectoryConfig {
+            state_path: Some(path.to_path_buf()),
+            put_burst: 1000,
+            ..DirectoryConfig::default()
+        }
+    }
+
+    fn open_faulty(config: DirectoryConfig) -> (Directory, Arc<Mutex<Faults>>) {
+        let faults = Arc::new(Mutex::new(Faults::default()));
+        let shared = faults.clone();
+        let directory = Directory::open_with(
+            config,
+            Arc::new(move |file| {
+                Box::new(Faulty {
+                    file,
+                    faults: shared.clone(),
+                })
+            }),
+        )
+        .expect("open");
+        (directory, faults)
+    }
+
+    fn identity(seed: u8) -> Identity {
+        MlDsa44SecretKey::from_seed(&[seed; 32])
+            .expect("ML-DSA-44 key from seed")
+            .into()
+    }
+
+    /// A statement for `identity` saying it is at port `port`.
+    fn signed(identity: &Identity, port: u16, issued_at: u64, expires_at: u64) -> Vec<u8> {
+        let data = EndpointData::from_iter([TransportAddr::Ip(
+            format!("192.0.2.7:{port}").parse().unwrap(),
+        )]);
+        AddressStatement::sign(identity, &data, issued_at, expires_at)
+            .expect("sign")
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// What is served for `identity`, as a sorted list of statement bytes.
+    fn served(directory: &Directory, identity: &Identity, now: u64) -> Vec<Vec<u8>> {
+        let mut held = directory.get(identity.endpoint_id(), now);
+        held.sort();
+        held
+    }
+
+    fn sorted(mut statements: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        statements.sort();
+        statements
+    }
+
+    fn put(directory: &Directory, identity: &Identity, bytes: &[u8], now: u64) -> PutResult {
+        directory.put(identity.endpoint_id(), bytes, now)
+    }
+
+    fn is_storage(result: &PutResult) -> bool {
+        matches!(result, PutResult::Storage(_))
+    }
+
+    /// A failed sync leaves nothing in memory, a retry of the same bytes is written,
+    /// and a restart serves it.
+    #[test]
+    fn a_failed_sync_changes_nothing_and_a_retry_is_written() {
+        let path = temp_path("sync");
+        let (directory, faults) = open_faulty(config(&path));
+        let key = identity(1);
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let a = signed(&key, 1, t, t + 15 * MINUTE);
+        let b = signed(&key, 2, t + 1, t + 15 * MINUTE);
+        assert_eq!(put(&directory, &key, &a, t), PutResult::Held(PutOutcome::Stored));
+
+        faults.lock().unwrap().failing_syncs = 1;
+        assert!(is_storage(&put(&directory, &key, &b, t + 2)));
+        assert_eq!(served(&directory, &key, t + 2), vec![a.clone()], "not durable, not served");
+
+        assert_eq!(
+            put(&directory, &key, &b, t + 3),
+            PutResult::Held(PutOutcome::Stored),
+            "the retry is written, not answered Unchanged"
+        );
+        assert_eq!(served(&directory, &key, t + 3), vec![b.clone()]);
+        drop(directory);
+
+        let restarted = Directory::open(config(&path)).expect("reopen");
+        assert_eq!(served(&restarted, &key, t + 4), vec![b]);
+    }
+
+    /// An equal-time conflict that was durable is never replaced by one of its sides,
+    /// whatever the writes in between do; and a conflicting statement whose write
+    /// failed is served only once its retry is durable.
+    #[test]
+    fn a_durable_conflict_survives_a_failed_write_a_retry_and_restarts() {
+        let path = temp_path("conflict");
+        let (directory, faults) = open_faulty(config(&path));
+        let key = identity(2);
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let a = signed(&key, 1, t, t + 15 * MINUTE);
+        let b = signed(&key, 2, t, t + 15 * MINUTE);
+        let c = signed(&key, 3, t, t + 15 * MINUTE);
+        assert_eq!(put(&directory, &key, &a, t), PutResult::Held(PutOutcome::Stored));
+        assert_eq!(served(&directory, &key, t), vec![a.clone()]);
+
+        // B conflicts with A; its write fails part way.
+        faults.lock().unwrap().write_budget = Some(100);
+        assert!(is_storage(&put(&directory, &key, &b, t + 1)));
+        faults.lock().unwrap().write_budget = None;
+        assert_eq!(served(&directory, &key, t + 1), vec![a.clone()], "only A is durable");
+
+        // B again: written now, so both are served.
+        assert_eq!(
+            put(&directory, &key, &b, t + 2),
+            PutResult::Held(PutOutcome::Conflicting)
+        );
+        assert_eq!(served(&directory, &key, t + 2), sorted(vec![a.clone(), b.clone()]));
+        drop(directory);
+
+        let (restarted, faults) = open_faulty(config(&path));
+        assert_eq!(
+            served(&restarted, &key, t + 3),
+            sorted(vec![a.clone(), b.clone()]),
+            "the durable conflict, after a restart"
+        );
+
+        // C conflicts with both; its sync fails, and its retry is answered.
+        faults.lock().unwrap().failing_syncs = 1;
+        assert!(is_storage(&put(&restarted, &key, &c, t + 4)));
+        assert_eq!(served(&restarted, &key, t + 4), sorted(vec![a.clone(), b.clone()]));
+        assert_eq!(
+            put(&restarted, &key, &c, t + 5),
+            PutResult::Held(PutOutcome::Conflicting)
+        );
+        drop(restarted);
+
+        let again = Directory::open(config(&path)).expect("reopen");
+        assert_eq!(served(&again, &key, t + 6), sorted(vec![a, b, c]));
+    }
+
+    /// After a write that stopped part way through a record, a later record is not
+    /// appended behind the partial one: it survives a restart.
+    #[test]
+    fn a_partial_append_is_cut_back_and_later_records_survive() {
+        let path = temp_path("partial");
+        let (directory, faults) = open_faulty(config(&path));
+        let key = identity(3);
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let a = signed(&key, 1, t, t + 15 * MINUTE);
+        let b = signed(&key, 2, t + 1, t + 15 * MINUTE);
+        let c = signed(&key, 3, t + 2, t + 15 * MINUTE);
+        assert_eq!(put(&directory, &key, &a, t), PutResult::Held(PutOutcome::Stored));
+
+        faults.lock().unwrap().write_budget = Some(10);
+        assert!(is_storage(&put(&directory, &key, &b, t + 3)));
+        faults.lock().unwrap().write_budget = None;
+
+        assert_eq!(put(&directory, &key, &c, t + 4), PutResult::Held(PutOutcome::Stored));
+        drop(directory);
+
+        let restarted = Directory::open(config(&path)).expect("reopen");
+        assert_eq!(served(&restarted, &key, t + 5), vec![c]);
+    }
+
+    /// If the file cannot be cut back, nothing is written until it can.
+    #[test]
+    fn a_file_that_cannot_be_cut_back_takes_no_records_until_it_can() {
+        let path = temp_path("uncut");
+        let (directory, faults) = open_faulty(config(&path));
+        let key = identity(4);
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let a = signed(&key, 1, t, t + 15 * MINUTE);
+        let b = signed(&key, 2, t + 1, t + 15 * MINUTE);
+        let c = signed(&key, 3, t + 2, t + 15 * MINUTE);
+        assert_eq!(put(&directory, &key, &a, t), PutResult::Held(PutOutcome::Stored));
+
+        {
+            let mut f = faults.lock().unwrap();
+            f.write_budget = Some(10);
+            f.failing_set_lens = 2;
+        }
+        assert!(is_storage(&put(&directory, &key, &b, t + 3)));
+        faults.lock().unwrap().write_budget = None;
+        let partial = std::fs::metadata(&path).unwrap().len();
+        // The cut fails again: C is refused and not written behind the partial record.
+        assert!(is_storage(&put(&directory, &key, &c, t + 4)));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), partial);
+        assert_eq!(served(&directory, &key, t + 4), vec![a.clone()]);
+        // The cut works now: C is written.
+        assert_eq!(put(&directory, &key, &c, t + 5), PutResult::Held(PutOutcome::Stored));
+        drop(directory);
+
+        let restarted = Directory::open(config(&path)).expect("reopen");
+        assert_eq!(served(&restarted, &key, t + 6), vec![c]);
+    }
+
+    /// Endpoints past their retention free their slots in a running directory.
+    #[test]
+    fn expired_endpoints_free_their_slots_while_running() {
+        let path = temp_path("prune");
+        let (directory, _faults) = open_faulty(DirectoryConfig {
+            max_endpoints: 2,
+            mark_retention: Duration::from_secs(60),
+            ..config(&path)
+        });
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let (one, two, three) = (identity(5), identity(6), identity(7));
+        for key in [&one, &two] {
+            let s = signed(key, 1, t, t + MINUTE);
+            assert_eq!(put(&directory, key, &s, t), PutResult::Held(PutOutcome::Stored));
+        }
+        let early = signed(&three, 1, t, t + 15 * MINUTE);
+        assert_eq!(put(&directory, &three, &early, t + 1), PutResult::Full);
+
+        // One minute to expire, one more of retention: both slots are free.
+        let late = t + 2 * MINUTE + 1;
+        let s = signed(&three, 2, late, late + 15 * MINUTE);
+        assert_eq!(put(&directory, &three, &s, late), PutResult::Held(PutOutcome::Stored));
+        assert_eq!(directory.state.lock().unwrap().directory.endpoints(), 1);
+    }
+
+    /// The state file stays within its bound while one endpoint keeps republishing,
+    /// and a restart reads back the newest statement.
+    #[test]
+    fn the_state_file_is_compacted_while_running() {
+        let path = temp_path("compact");
+        let (directory, _faults) = open_faulty(config(&path));
+        let key = identity(8);
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let mut last = Vec::new();
+        let mut largest = 0;
+        for i in 0..100u64 {
+            last = signed(&key, 1 + i as u16, t + i, t + 15 * MINUTE);
+            assert_eq!(
+                put(&directory, &key, &last, t + i),
+                PutResult::Held(PutOutcome::Stored)
+            );
+            largest = largest.max(std::fs::metadata(&path).unwrap().len());
+        }
+        let record = 4 + last.len() as u64;
+        // At most four times what a rewrite leaves, plus 64 KiB, plus the record that
+        // crossed the line.
+        let bound = 4 * record + 64 * 1024 + record;
+        assert!(largest <= bound, "the file reached {largest} bytes, bound {bound}");
+        drop(directory);
+
+        let restarted = Directory::open(config(&path)).expect("reopen");
+        assert_eq!(served(&restarted, &key, t + 100), vec![last]);
     }
 }
