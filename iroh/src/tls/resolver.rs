@@ -113,12 +113,9 @@ impl rustls::sign::SigningKey for IrohSigningKey {
 
 impl rustls::sign::Signer for IrohSigningKey {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
-        match &self.identity {
-            Identity::Ed25519(key) => Ok(key.sign(message).to_bytes().to_vec()),
-            Identity::MlDsa44(key) => key
-                .sign(message)
-                .map_err(|err| rustls::Error::General(err.to_string())),
-        }
+        self.identity
+            .sign(message)
+            .map_err(|err| rustls::Error::General(err.to_string()))
     }
 
     fn scheme(&self) -> rustls::SignatureScheme {

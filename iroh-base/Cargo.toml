@@ -26,6 +26,8 @@ serde = { version = "1", features = ["derive", "rc"] }
 n0-error = "1.0.0"
 zeroize = { version = "1.9", optional = true, features = ["derive"] }
 blake3 = { version = "1.8", optional = true }
+# ML-DSA-44 identities (FIPS 204) sign and verify through aws-lc-rs, as triblespace-core does.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 
 # wasm-in-browser dependencies
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
@@ -54,6 +56,8 @@ key = [
   "dep:zeroize",
   "relay",
 ]
+# The endpoint identity (Ed25519 or ML-DSA-44) and typed signature checks.
+ml-dsa = ["key", "dep:aws-lc-rs"]
 relay = [
   "dep:url",
   "dep:derive_more",

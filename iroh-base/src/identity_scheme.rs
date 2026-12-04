@@ -91,6 +91,59 @@ impl IdentityScheme {
     }
 }
 
+/// A signature did not verify under a typed key, or the key or blob was malformed.
+#[cfg(feature = "ml-dsa")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, derive_more::Display)]
+#[display("signature does not verify under the typed key")]
+pub struct TypedSignatureError;
+
+#[cfg(feature = "ml-dsa")]
+impl std::error::Error for TypedSignatureError {}
+
+#[cfg(feature = "ml-dsa")]
+impl IdentityScheme {
+    /// The scheme a typed public-key blob opens with, and the key after it.
+    ///
+    /// The blob is the scheme id followed by the canonical key, as
+    /// [`crate::Identity::public_key_blob`] makes it. The key's length is
+    /// checked against the scheme.
+    pub fn split_blob(blob: &[u8]) -> Option<(IdentityScheme, &[u8])> {
+        let (id, key) = blob.split_at_checked(16)?;
+        let scheme = Self::ALL.into_iter().find(|s| s.scheme_id()[..] == id[..])?;
+        (key.len() == scheme.public_key_len()).then_some((scheme, key))
+    }
+
+    /// Verifies `signature` over `message` under `key` in this scheme.
+    ///
+    /// Ed25519 uses strict verification; ML-DSA-44 the pure interface with an
+    /// empty context, as the TLS verifier and triblespace-core do.
+    pub fn verify(
+        self,
+        key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), TypedSignatureError> {
+        match self {
+            IdentityScheme::Ed25519 => {
+                let key = PublicKey::try_from(key).map_err(|_| TypedSignatureError)?;
+                let signature: &[u8; 64] =
+                    signature.try_into().map_err(|_| TypedSignatureError)?;
+                key.verify(message, &crate::Signature::from_bytes(signature))
+                    .map_err(|_| TypedSignatureError)
+            }
+            IdentityScheme::MlDsa44 => {
+                use aws_lc_rs::signature::VerificationAlgorithm;
+                if key.len() != self.public_key_len() {
+                    return Err(TypedSignatureError);
+                }
+                aws_lc_rs::signature::ML_DSA_44
+                    .verify_sig(key, message, signature)
+                    .map_err(|_| TypedSignatureError)
+            }
+        }
+    }
+}
+
 impl Display for IdentityScheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())

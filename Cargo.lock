@@ -2284,6 +2284,7 @@ dependencies = [
 name = "iroh-base"
 version = "1.4.1"
 dependencies = [
+ "aws-lc-rs",
  "blake3",
  "curve25519-dalek",
  "data-encoding",
