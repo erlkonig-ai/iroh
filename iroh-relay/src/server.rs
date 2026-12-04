@@ -1716,12 +1716,28 @@ mod directory_route_tests {
         .expect("spawn")
     }
 
+    /// An HTTP client with an explicit provider: with ring and aws-lc-rs both linked
+    /// there is no process default to fall back on.
+    fn http() -> reqwest::Client {
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        reqwest::Client::builder()
+            .use_preconfigured_tls(config)
+            .build()
+            .unwrap()
+    }
+
     fn url(server: &Server, id: EndpointId) -> String {
         format!("http://{}{DIRECTORY_PATH}/{id}", server.http_addr().unwrap())
     }
 
     async fn put(server: &Server, id: EndpointId, body: Vec<u8>) -> StatusCode {
-        reqwest::Client::new()
+        http()
             .put(url(server, id))
             .body(body)
             .send()
@@ -1731,7 +1747,7 @@ mod directory_route_tests {
     }
 
     async fn get(server: &Server, id: EndpointId) -> (StatusCode, Vec<Vec<u8>>) {
-        let response = reqwest::Client::new()
+        let response = http()
             .get(url(server, id))
             .send()
             .await
@@ -1765,7 +1781,9 @@ mod directory_route_tests {
         AddressStatement::verify(&held[0], id, now()).expect("verifies for its handle");
 
         // The relay's own routes are still there beside it.
-        let root = reqwest::get(format!("http://{}/", server.http_addr().unwrap()))
+        let root = http()
+            .get(format!("http://{}/", server.http_addr().unwrap()))
+            .send()
             .await
             .unwrap();
         assert_eq!(root.status(), StatusCode::OK);
@@ -1796,7 +1814,7 @@ mod directory_route_tests {
             StatusCode::PAYLOAD_TOO_LARGE
         );
 
-        let bad_path = reqwest::Client::new()
+        let bad_path = http()
             .put(format!(
                 "http://{}{DIRECTORY_PATH}/not-a-handle",
                 server.http_addr().unwrap()
@@ -1943,6 +1961,34 @@ mod directory_route_tests {
         let id = ml_dsa(11).endpoint_id();
         assert_eq!(get(&server, id).await.0, StatusCode::NOT_FOUND);
         assert_eq!(put(&server, id, vec![1, 2, 3]).await, StatusCode::NOT_FOUND);
+    }
+
+    /// `accept_conn_limit` and `accept_conn_burst` bound new connections: past the
+    /// burst a connection is closed before any request is read.
+    #[tokio::test]
+    async fn new_connections_are_rate_limited() {
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.limits.accept_conn_limit = Some(0.001);
+        relay.limits.accept_conn_burst = Some(2);
+        let server = Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await
+        .unwrap();
+        let mut served = 0;
+        for _ in 0..5 {
+            // A new client per request is a new connection per request.
+            let response = http()
+                .get(format!("http://{}/ping", server.http_addr().unwrap()))
+                .send()
+                .await;
+            if response.is_ok_and(|r| r.status() == StatusCode::OK) {
+                served += 1;
+            }
+        }
+        assert_eq!(served, 2, "the burst, then nothing at a rate of one per 1000 s");
     }
 
     /// One key handle may hold at most `connections_per_endpoint` relay connections.
