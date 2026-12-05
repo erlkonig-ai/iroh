@@ -6063,6 +6063,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xor-routing"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
 name = "yansi"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

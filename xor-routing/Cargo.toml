@@ -1,0 +1,17 @@
+[package]
+name = "xor-routing"
+version = "0.1.0"
+edition = "2024"
+description = "Bounded, transport-independent XOR (Kademlia-style) routing table and iterative lookup"
+license = "MIT OR Apache-2.0"
+rust-version = "1.91"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+# Only the opt-in lookup probes derive their synthetic identities from it.
+blake3 = "1"
