@@ -153,6 +153,27 @@ impl RemotePathState {
         self.prune_paths();
     }
 
+    /// Forgets the addresses that only an address lookup gave and that were never opened.
+    ///
+    /// A lookup's answer is a hint as of that lookup run. An address it gave that never
+    /// carried a path is vouched for by nothing else, so a new dial asks the lookups again
+    /// instead of sending to it: an address the lookups still give comes back with their
+    /// answer, and one they stopped giving is not dialled. Addresses the application or a
+    /// connection gave, and paths that are or were open, are kept.
+    pub(super) fn forget_unconfirmed_lookup_hints(&mut self) {
+        self.paths.retain(|addr, state| {
+            let confirmed = matches!(state.status, PathStatus::Open | PathStatus::Inactive(_))
+                || state
+                    .sources
+                    .keys()
+                    .any(|source| !matches!(source, Source::AddressLookup { .. }));
+            if !confirmed {
+                trace!(?addr, "forgetting an unconfirmed address lookup hint");
+            }
+            confirmed
+        });
+    }
+
     /// Sends back on `tx` once a possible path to the remote is known.
     ///
     /// If there already is a known path, `Ok(())` is returned immediately. Otherwise an
@@ -551,6 +572,33 @@ mod tests {
             paths.len(),
             "should keep MAX_NON_RELAY_PATHS when all paths failed"
         );
+    }
+
+    #[test]
+    fn unconfirmed_lookup_hints_are_forgotten_and_nothing_else() {
+        let mut state = RemotePathState::new(Default::default());
+        let lookup = Source::AddressLookup {
+            name: "test".to_string(),
+        };
+        // Lookup-only, never opened: unknown and unusable go.
+        state.insert_multiple([ip_addr(1), ip_addr(2)].into_iter(), lookup.clone());
+        state.paths.get_mut(&ip_addr(2)).unwrap().status = PathStatus::Unusable;
+        // Lookup-only but opened once, or open now: kept.
+        state.insert_multiple([ip_addr(3), ip_addr(4)].into_iter(), lookup.clone());
+        state.paths.get_mut(&ip_addr(3)).unwrap().status = PathStatus::Inactive(Instant::now());
+        state.paths.get_mut(&ip_addr(4)).unwrap().status = PathStatus::Open;
+        // Also given by the application or a connection: kept.
+        state.insert_multiple([ip_addr(5)].into_iter(), lookup.clone());
+        state.insert_multiple([ip_addr(5)].into_iter(), Source::App);
+        state.insert_multiple([ip_addr(6)].into_iter(), Source::Connection);
+        state.insert_multiple([ip_addr(7)].into_iter(), Source::App);
+
+        state.forget_unconfirmed_lookup_hints();
+        let mut kept: Vec<_> = state.addrs().cloned().collect();
+        kept.sort();
+        let mut expected: Vec<_> = (3..=7).map(ip_addr).collect();
+        expected.sort();
+        assert_eq!(kept, expected);
     }
 
     #[test]

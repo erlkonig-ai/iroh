@@ -853,6 +853,11 @@ impl State {
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
         let addrs = to_transports_addr(self.endpoint_id, addrs);
+        // With no selected path this dial asks the lookups again (below); what they gave
+        // before and never opened stands only if they give it again.
+        if self.selected_path.is_none() {
+            self.paths.forget_unconfirmed_lookup_hints();
+        }
         self.paths.insert_multiple(addrs, Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
