@@ -547,6 +547,32 @@ impl IterativeLookup {
         self.target
     }
 
+    /// Admit further seeds into a running lookup, the way [`Self::with_params`]
+    /// admits its first ones: at most [`Params::k`] closest distinct
+    /// identities, never the local one, never a peer this lookup already
+    /// asked. Requests in flight and answers already recorded are unchanged,
+    /// and the shortlist stays bounded.
+    ///
+    /// A seed is only a candidate to ask. It confers no authentication and
+    /// touches no routing table; the caller filters seeds (for example by
+    /// [`RoutingTable::query_eligible`]) before passing them in. Seeds may be
+    /// added after every earlier request failed, which revives a finished
+    /// lookup.
+    pub fn add_seeds<I>(&mut self, seeds: I)
+    where
+        I: IntoIterator<Item = PeerId>,
+    {
+        let queried = &self.queried;
+        let fresh = bounded_closest(
+            self.target,
+            self.local,
+            self.params.k,
+            seeds.into_iter().filter(|peer| !queried.contains(peer)),
+        );
+        self.add_candidates(fresh);
+        self.trim_shortlist();
+    }
+
     /// Mark and return the next closest batch, never exceeding
     /// [`Params::alpha`] concurrent requests. An empty batch with
     /// `is_finished() == false` means earlier requests are still in flight.
@@ -1265,6 +1291,104 @@ mod tests {
         assert_eq!(contacted, K);
         assert_eq!(routes.learned_len(), 0);
         assert_eq!(routes.len(now), 0);
+    }
+
+    #[test]
+    fn added_seeds_revive_a_lookup_after_a_dead_first_wave() {
+        let now = Instant::now();
+        let local = id(0);
+        let target = id(100);
+        let mut routes = RoutingTable::new(local);
+        let mut lookup = IterativeLookup::new(local, target, [id(1)]);
+
+        assert_eq!(lookup.next_batch(), vec![id(1)]);
+        assert!(lookup.record_failure(id(1), &mut routes, false, now));
+        assert!(lookup.is_finished());
+
+        // The dead seed is not asked again; the new ones are, closest first.
+        lookup.add_seeds([id(1), id(3), id(2)]);
+        assert!(!lookup.is_finished());
+        assert_eq!(lookup.next_batch(), vec![id(2), id(3)]);
+        // A seed is only a candidate to ask: no table entry, no responder.
+        assert_eq!(routes.state(id(2)), None);
+        assert_eq!(routes.state(id(3)), None);
+        assert!(lookup.closest_authenticated_responders().is_empty());
+
+        assert!(lookup.record_authenticated_response(id(2), [target], &mut routes, now));
+        assert!(lookup.record_failure(id(3), &mut routes, false, now));
+        assert_eq!(routes.state(id(2)), Some(RouteState::Verified));
+        assert_eq!(lookup.next_batch(), vec![target]);
+        assert!(lookup.record_authenticated_response(target, [], &mut routes, now));
+        assert!(lookup.is_finished());
+        assert_eq!(lookup.closest_authenticated_responders(), &[target, id(2)]);
+    }
+
+    #[test]
+    fn added_seeds_skip_asked_duplicate_and_local_peers_and_keep_requests_in_flight() {
+        let now = Instant::now();
+        let local = id(0);
+        let target = id(100);
+        let mut routes = RoutingTable::new(local);
+        let mut lookup = IterativeLookup::new(local, target, [id(1), id(2)]);
+
+        assert_eq!(lookup.next_batch_up_to(1), vec![id(1)]);
+        assert!(lookup.record_authenticated_response(id(1), [], &mut routes, now));
+        assert_eq!(lookup.next_batch_up_to(1), vec![id(2)]);
+
+        // id(1) answered, id(2) is in flight: neither becomes pending again.
+        lookup.add_seeds([id(1), id(2), id(2), local, id(3), id(3)]);
+        assert_eq!(lookup.shortlist_len(), 3);
+        assert_eq!(lookup.next_batch(), vec![id(3)]);
+        assert!(lookup.next_batch().is_empty());
+
+        // The request in flight completes as before; an answered one cannot
+        // answer twice.
+        assert!(lookup.record_authenticated_response(id(2), [], &mut routes, now));
+        assert!(!lookup.record_authenticated_response(id(1), [], &mut routes, now));
+        assert!(lookup.record_failure(id(3), &mut routes, false, now));
+        assert!(lookup.is_finished());
+        assert_eq!(lookup.closest_authenticated_responders(), &[id(1), id(2)]);
+    }
+
+    #[test]
+    fn added_seeds_are_bounded_by_k_and_keep_the_closest() {
+        let now = Instant::now();
+        let params = Params::new(4, 2, Duration::from_secs(60), Duration::from_secs(10))
+            .expect("supported parameters");
+        let local = id(0);
+        let target = id(100);
+        let mut routes = RoutingTable::with_params(local, params);
+        let mut lookup = IterativeLookup::with_params(local, target, [], params);
+        assert!(lookup.is_finished());
+
+        let offered: Vec<_> = (1..=40).map(id).collect();
+        lookup.add_seeds(offered.iter().copied());
+        assert_eq!(lookup.shortlist_len(), params.k());
+
+        let mut expected = offered.clone();
+        expected.sort_unstable_by(|a, b| distance_cmp(target, *a, *b));
+        let mut contacted = Vec::new();
+        while !lookup.is_finished() {
+            let batch = lookup.next_batch();
+            assert!(!batch.is_empty() && batch.len() <= params.alpha());
+            for peer in batch {
+                contacted.push(peer);
+                assert!(lookup.record_failure(peer, &mut routes, false, now));
+            }
+        }
+        assert_eq!(contacted, expected[..params.k()]);
+
+        // Offered again, the asked ones are skipped and the next K are admitted.
+        lookup.add_seeds(offered.iter().copied());
+        assert_eq!(lookup.shortlist_len(), params.k());
+        let mut second = Vec::new();
+        while !lookup.is_finished() {
+            for peer in lookup.next_batch() {
+                second.push(peer);
+                assert!(lookup.record_failure(peer, &mut routes, false, now));
+            }
+        }
+        assert_eq!(second, expected[params.k()..2 * params.k()]);
     }
 
     #[test]
