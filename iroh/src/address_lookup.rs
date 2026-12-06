@@ -380,6 +380,8 @@ pub struct Item {
     /// Must be microseconds since the unix epoch.
     // TODO(ramfox): this is currently unused. As we develop more `AddressLookup`s, we may discover that we do not need this. It is only truly relevant when comparing `relay_urls`, since we can attempt to dial any number of socket addresses, but expect each endpoint to have one "home relay" that we will attempt to contact them on. This means we would need some way to determine which relay url to choose between, if more than one relay url is reported.
     last_updated: Option<u64>,
+    /// Whether the source answers every resolve in full, see [`Item::whole_answer`].
+    whole_answer: bool,
 }
 
 impl Item {
@@ -393,7 +395,25 @@ impl Item {
             endpoint_info,
             provenance,
             last_updated,
+            whole_answer: false,
         }
+    }
+
+    /// Marks this item as its source's whole current answer for the endpoint.
+    ///
+    /// A source that marks its items so answers every resolve with every address it
+    /// currently vouches for, and with none it stopped vouching for. An address such a
+    /// source gave, that never opened a path and that no other source gave, is then not
+    /// dialled again unless the source gives it again: a new dial asks the source anew.
+    /// Items not so marked are hints that stand until pruned, as before.
+    pub fn whole_answer(mut self) -> Self {
+        self.whole_answer = true;
+        self
+    }
+
+    /// Whether this item is its source's whole current answer, see [`Item::whole_answer`].
+    pub fn is_whole_answer(&self) -> bool {
+        self.whole_answer
     }
 
     /// Returns the endpoint id of the discovered endpoint.

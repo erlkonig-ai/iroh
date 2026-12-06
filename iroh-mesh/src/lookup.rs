@@ -11,6 +11,12 @@
 //!   complete: a newer one replaces it, never merges with it. Referrals are
 //!   bounded per handle ([`MAX_ADDRS`]) and in total.
 //!
+//! Its answers are whole answers (`Item::whole_answer`): each resolve gives
+//! every address the lookup vouches for now, so an address it gave before that
+//! never opened a path, and that no other source gave, is not dialled again
+//! unless it is given again. An expired referral is thus not dialled from the
+//! transport's cache.
+//!
 //! Nothing here authorizes anything: every dial still authenticates the
 //! handle in TLS.
 
@@ -246,7 +252,7 @@ impl AddressLookup for MeshLookup {
             return None;
         }
         let info = EndpointInfo::new(endpoint_id).with_ip_addrs(addrs);
-        let item = Item::new(info, PROVENANCE, None);
+        let item = Item::new(info, PROVENANCE, None).whole_answer();
         Some(Box::pin(n0_future::stream::iter([Ok(item)])))
     }
 }

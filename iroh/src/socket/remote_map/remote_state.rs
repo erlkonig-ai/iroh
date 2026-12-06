@@ -853,10 +853,12 @@ impl State {
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
         let addrs = to_transports_addr(self.endpoint_id, addrs);
-        // With no selected path this dial asks the lookups again (below); what they gave
-        // before and never opened stands only if they give it again.
-        if self.selected_path.is_none() {
-            self.paths.forget_unconfirmed_lookup_hints();
+        // With no selected path and no lookup run in flight, this dial starts a new run
+        // (below). What only whole-answer sources gave before, and never opened, stands only
+        // if they give it again. A run still in flight is not restarted, so nothing it gave
+        // is forgotten.
+        if self.selected_path.is_none() && self.address_lookup_stream.is_none() {
+            self.paths.forget_unconfirmed_whole_answer_hints();
         }
         self.paths.insert_multiple(addrs, Source::App);
         self.paths.resolve_remote(tx);
@@ -916,6 +918,9 @@ impl State {
                     let source = Source::AddressLookup {
                         name: item.provenance().to_string(),
                     };
+                    if item.is_whole_answer() {
+                        self.paths.note_whole_answer_source(source.clone());
+                    }
                     let addrs =
                         to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs);
                     self.paths.insert_multiple(addrs, source);

@@ -33,6 +33,8 @@ pub(super) struct RemotePathState {
     /// These paths might be entirely impossible to use, since they are added by Address Lookup
     /// mechanisms. The are only potentially usable.
     paths: FxHashMap<transports::Addr, PathState>,
+    /// Lookup sources that answer every resolve in full, see [`Self::note_whole_answer_source`].
+    whole_answer_sources: HashSet<Source>,
     /// Pending resolve requests from [`Self::resolve_remote`].
     pending_resolve_requests: VecDeque<oneshot::Sender<Result<(), AddressLookupFailed>>>,
     metrics: Arc<SocketMetrics>,
@@ -58,6 +60,7 @@ impl RemotePathState {
     pub(super) fn new(metrics: Arc<SocketMetrics>) -> Self {
         Self {
             paths: Default::default(),
+            whole_answer_sources: Default::default(),
             pending_resolve_requests: Default::default(),
             metrics,
         }
@@ -153,22 +156,27 @@ impl RemotePathState {
         self.prune_paths();
     }
 
-    /// Forgets the addresses that only an address lookup gave and that were never opened.
+    /// Notes that `source` gives whole answers, see [`Item::whole_answer`].
     ///
-    /// A lookup's answer is a hint as of that lookup run. An address it gave that never
-    /// carried a path is vouched for by nothing else, so a new dial asks the lookups again
-    /// instead of sending to it: an address the lookups still give comes back with their
-    /// answer, and one they stopped giving is not dialled. Addresses the application or a
-    /// connection gave, and paths that are or were open, are kept.
-    pub(super) fn forget_unconfirmed_lookup_hints(&mut self) {
+    /// [`Item::whole_answer`]: crate::address_lookup::Item::whole_answer
+    pub(super) fn note_whole_answer_source(&mut self, source: Source) {
+        self.whole_answer_sources.insert(source);
+    }
+
+    /// Forgets the addresses that only whole-answer lookup sources gave and that were never
+    /// opened.
+    ///
+    /// Such a source answers every resolve in full, so an address it gave that never carried
+    /// a path stands only if it gives it again, and the caller starts the lookup run that
+    /// asks. Addresses that any other source gave (the application, a connection, a lookup
+    /// that gives hints), and paths that are or were open, are kept.
+    pub(super) fn forget_unconfirmed_whole_answer_hints(&mut self) {
+        let whole = &self.whole_answer_sources;
         self.paths.retain(|addr, state| {
             let confirmed = matches!(state.status, PathStatus::Open | PathStatus::Inactive(_))
-                || state
-                    .sources
-                    .keys()
-                    .any(|source| !matches!(source, Source::AddressLookup { .. }));
+                || state.sources.keys().any(|source| !whole.contains(source));
             if !confirmed {
-                trace!(?addr, "forgetting an unconfirmed address lookup hint");
+                trace!(?addr, "forgetting an unconfirmed whole-answer lookup hint");
             }
             confirmed
         });
@@ -575,28 +583,37 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_lookup_hints_are_forgotten_and_nothing_else() {
+    fn only_unconfirmed_whole_answer_hints_are_forgotten() {
         let mut state = RemotePathState::new(Default::default());
-        let lookup = Source::AddressLookup {
-            name: "test".to_string(),
+        let whole = Source::AddressLookup {
+            name: "whole".to_string(),
         };
-        // Lookup-only, never opened: unknown and unusable go.
-        state.insert_multiple([ip_addr(1), ip_addr(2)].into_iter(), lookup.clone());
+        let hints = Source::AddressLookup {
+            name: "hints".to_string(),
+        };
+        state.note_whole_answer_source(whole.clone());
+        // Only the whole-answer source, never opened: unknown and unusable go.
+        state.insert_multiple([ip_addr(1), ip_addr(2)].into_iter(), whole.clone());
         state.paths.get_mut(&ip_addr(2)).unwrap().status = PathStatus::Unusable;
-        // Lookup-only but opened once, or open now: kept.
-        state.insert_multiple([ip_addr(3), ip_addr(4)].into_iter(), lookup.clone());
+        // Only the whole-answer source but opened once, or open now: kept.
+        state.insert_multiple([ip_addr(3), ip_addr(4)].into_iter(), whole.clone());
         state.paths.get_mut(&ip_addr(3)).unwrap().status = PathStatus::Inactive(Instant::now());
         state.paths.get_mut(&ip_addr(4)).unwrap().status = PathStatus::Open;
-        // Also given by the application or a connection: kept.
-        state.insert_multiple([ip_addr(5)].into_iter(), lookup.clone());
-        state.insert_multiple([ip_addr(5)].into_iter(), Source::App);
-        state.insert_multiple([ip_addr(6)].into_iter(), Source::Connection);
-        state.insert_multiple([ip_addr(7)].into_iter(), Source::App);
+        // Also given by a hint source, the application or a connection: kept.
+        state.insert_multiple(
+            [ip_addr(5), ip_addr(6), ip_addr(7)].into_iter(),
+            whole.clone(),
+        );
+        state.insert_multiple([ip_addr(5)].into_iter(), hints.clone());
+        state.insert_multiple([ip_addr(6)].into_iter(), Source::App);
+        state.insert_multiple([ip_addr(7)].into_iter(), Source::Connection);
+        // Only a hint source, never opened: kept, as before.
+        state.insert_multiple([ip_addr(8)].into_iter(), hints.clone());
 
-        state.forget_unconfirmed_lookup_hints();
+        state.forget_unconfirmed_whole_answer_hints();
         let mut kept: Vec<_> = state.addrs().cloned().collect();
         kept.sort();
-        let mut expected: Vec<_> = (3..=7).map(ip_addr).collect();
+        let mut expected: Vec<_> = (3..=8).map(ip_addr).collect();
         expected.sort();
         assert_eq!(kept, expected);
     }
