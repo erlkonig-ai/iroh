@@ -360,7 +360,7 @@ impl Mesh {
             .chain(self.inner.lookup.saved(SystemTime::now()))
             .map(|id| *id.as_bytes())
             .collect();
-        let k = self.inner.config.routing.k;
+        let k = self.inner.config.routing.k();
         seeds.extend(
             self.table()
                 .closest(key, k, local, Instant::now())
@@ -444,7 +444,7 @@ impl Mesh {
     }
 
     fn serve_find_peers(&self, asker: EndpointId, target: [u8; 32]) -> Response {
-        let limit = self.inner.config.routing.k.min(MAX_ENTRIES);
+        let limit = self.inner.config.routing.k().min(MAX_ENTRIES);
         let scope = self.inner.config.scope;
         let entries = self
             .table()

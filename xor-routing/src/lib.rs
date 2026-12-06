@@ -33,27 +33,26 @@ impl<T> Moment for T where T: Copy + Ord + Add<Duration, Output = T> {}
 /// The tunable bounds of a table and its lookups.
 ///
 /// [`Params::default`] gives the values the content DHT has always used.
+/// [`Params::new`] accepts only the supported range: `1 <= k <= MAX_K`,
+/// `1 <= alpha <= k`, and both intervals at most [`MAX_INTERVAL`]. Outside it
+/// a lookup could stall (no request allowed in flight), a bound could
+/// overflow, or a deadline could not be represented.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Params {
-    /// Peers retained in one XOR-distance bucket, the size of a lookup's
-    /// shortlist and of its result.
-    pub k: usize,
-    /// Maximum number of concurrent requests in one iterative lookup.
-    pub alpha: usize,
-    /// How long a peer whose request failed is withheld from lookups and
-    /// replies, whatever other peers say about it.
-    pub failure_cooldown: Duration,
-    /// How often one cooling route may be selected as a fallback seed. This
-    /// spaces selections; it is not single-flight, since a request waiting for
-    /// its first response can outlast it. A responder that catches up is
-    /// found again within about this interval, not a whole cooldown.
-    pub cooling_fallback_interval: Duration,
+    k: usize,
+    alpha: usize,
+    failure_cooldown: Duration,
+    cooling_fallback_interval: Duration,
 }
 
 /// Number of peers retained in one XOR-distance bucket by default.
 pub const K: usize = 20;
 /// Maximum number of concurrent requests in one iterative lookup by default.
 pub const ALPHA: usize = 3;
+/// The largest supported `k`.
+pub const MAX_K: usize = 1024;
+/// The longest supported cooldown or fallback interval.
+pub const MAX_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl Default for Params {
     fn default() -> Self {
@@ -66,7 +65,85 @@ impl Default for Params {
     }
 }
 
+/// A parameter outside the supported range of [`Params::new`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParamsError {
+    /// `k` is zero or above [`MAX_K`].
+    K,
+    /// `alpha` is zero or above `k`.
+    Alpha,
+    /// An interval is above [`MAX_INTERVAL`].
+    Interval,
+}
+
+impl std::fmt::Display for ParamsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ParamsError::K => "k must be between 1 and MAX_K",
+            ParamsError::Alpha => "alpha must be between 1 and k",
+            ParamsError::Interval => "intervals must be at most MAX_INTERVAL",
+        })
+    }
+}
+
+impl std::error::Error for ParamsError {}
+
 impl Params {
+    /// Parameters in the supported range, or which one is outside it.
+    ///
+    /// - `k`: peers retained per bucket, and the size of a lookup's shortlist
+    ///   and of its result.
+    /// - `alpha`: maximum number of concurrent requests in one iterative lookup.
+    /// - `failure_cooldown`: how long a peer whose request failed is withheld
+    ///   from lookups and replies, whatever other peers say about it.
+    /// - `cooling_fallback_interval`: how often one cooling route may be
+    ///   selected as a fallback seed. This spaces selections; it is not
+    ///   single-flight, since a request waiting for its first response can
+    ///   outlast it. A responder that catches up is found again within about
+    ///   this interval, not a whole cooldown.
+    pub fn new(
+        k: usize,
+        alpha: usize,
+        failure_cooldown: Duration,
+        cooling_fallback_interval: Duration,
+    ) -> Result<Self, ParamsError> {
+        if k == 0 || k > MAX_K {
+            return Err(ParamsError::K);
+        }
+        if alpha == 0 || alpha > k {
+            return Err(ParamsError::Alpha);
+        }
+        if failure_cooldown > MAX_INTERVAL || cooling_fallback_interval > MAX_INTERVAL {
+            return Err(ParamsError::Interval);
+        }
+        Ok(Self {
+            k,
+            alpha,
+            failure_cooldown,
+            cooling_fallback_interval,
+        })
+    }
+
+    /// Peers retained per bucket; a lookup's shortlist and result size.
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    /// Maximum concurrent requests in one iterative lookup.
+    pub fn alpha(&self) -> usize {
+        self.alpha
+    }
+
+    /// How long a failed peer is withheld.
+    pub fn failure_cooldown(&self) -> Duration {
+        self.failure_cooldown
+    }
+
+    /// How often one cooling route may be a fallback seed.
+    pub fn cooling_fallback_interval(&self) -> Duration {
+        self.cooling_fallback_interval
+    }
+
     fn routing_capacity(&self) -> usize {
         BUCKET_COUNT * self.k
     }
@@ -1485,11 +1562,14 @@ mod tests {
     #[test]
     fn explicit_params_bound_buckets_batches_and_results() {
         let now = Instant::now();
-        let params = Params {
-            k: 2,
-            alpha: 1,
-            ..Params::default()
-        };
+        let defaults = Params::default();
+        let params = Params::new(
+            2,
+            1,
+            defaults.failure_cooldown(),
+            defaults.cooling_fallback_interval(),
+        )
+        .unwrap();
         let local = id(0);
         let mut routes = RoutingTable::with_params(local, params);
         for n in 0x8000..0x8010 {
@@ -1505,6 +1585,64 @@ mod tests {
         assert!(lookup.record_authenticated_response(id(1), (2..=8).map(id), &mut routes, now));
         assert!(lookup.shortlist_len() <= 2);
         assert!(lookup.closest_authenticated_responders().len() <= 2);
+    }
+
+    #[test]
+    fn params_outside_the_supported_range_are_refused() {
+        let minute = std::time::Duration::from_secs(60);
+        let over = MAX_INTERVAL + std::time::Duration::from_nanos(1);
+        assert_eq!(Params::new(0, 1, minute, minute), Err(ParamsError::K));
+        assert_eq!(
+            Params::new(MAX_K + 1, 1, minute, minute),
+            Err(ParamsError::K)
+        );
+        assert_eq!(
+            Params::new(usize::MAX, 1, minute, minute),
+            Err(ParamsError::K)
+        );
+        assert_eq!(Params::new(20, 0, minute, minute), Err(ParamsError::Alpha));
+        assert_eq!(Params::new(20, 21, minute, minute), Err(ParamsError::Alpha));
+        assert_eq!(Params::new(20, 3, over, minute), Err(ParamsError::Interval));
+        assert_eq!(Params::new(20, 3, minute, over), Err(ParamsError::Interval));
+        let defaults = Params::default();
+        assert_eq!(
+            Params::new(
+                K,
+                ALPHA,
+                defaults.failure_cooldown(),
+                defaults.cooling_fallback_interval()
+            ),
+            Ok(defaults)
+        );
+    }
+
+    #[test]
+    fn the_edges_of_the_supported_range_work() {
+        let now = Instant::now();
+        let zero = std::time::Duration::ZERO;
+        // k = alpha = 1, no cooldown: a lookup asks one peer at a time and finishes.
+        let smallest = Params::new(1, 1, zero, zero).unwrap();
+        let mut routes = RoutingTable::with_params(id(0), smallest);
+        let mut lookup = IterativeLookup::with_params(id(0), id(9), (1..=4).map(id), smallest);
+        let mut asked = 0;
+        while !lookup.is_finished() {
+            let batch = lookup.next_batch();
+            assert_eq!(batch.len(), 1, "alpha 1 is one request in flight");
+            lookup.record_authenticated_response(batch[0], std::iter::empty(), &mut routes, now);
+            asked += 1;
+            assert!(asked <= 4, "the lookup ends");
+        }
+        assert!(lookup.closest_authenticated_responders().len() <= 1);
+        // k = alpha = MAX_K, the longest intervals: bounds are representable.
+        let largest = Params::new(MAX_K, MAX_K, MAX_INTERVAL, MAX_INTERVAL).unwrap();
+        assert_eq!(largest.routing_capacity(), 256 * MAX_K);
+        let mut routes = RoutingTable::with_params(id(0), largest);
+        routes.note_failure(id(5), now, false);
+        assert!(!routes.query_eligible(
+            id(5),
+            now + MAX_INTERVAL - std::time::Duration::from_secs(1)
+        ));
+        assert!(routes.query_eligible(id(5), now + MAX_INTERVAL));
     }
 
     /// A caller's own clock, such as a simulation's virtual time, works as is.
