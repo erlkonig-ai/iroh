@@ -23,7 +23,8 @@ const ECHO_ALPN: &[u8] = b"/iroh-mesh-test/echo/1";
 #[derive(Debug, Clone)]
 struct Scripted {
     id: EndpointId,
-    addr: SocketAddr,
+    /// `None`: the first run gives nothing and stays in flight.
+    addr: Option<SocketAddr>,
     hold: bool,
     given: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -32,8 +33,20 @@ impl Scripted {
     fn new(id: EndpointId, addr: SocketAddr, hold: bool) -> Self {
         Self {
             id,
-            addr,
+            addr: Some(addr),
             hold,
+            given: Arc::default(),
+        }
+    }
+}
+
+impl Scripted {
+    /// A source that never vouches for anything, and whose first run never ends.
+    fn silent(id: EndpointId) -> Self {
+        Self {
+            id,
+            addr: None,
+            hold: true,
             given: Arc::default(),
         }
     }
@@ -52,7 +65,10 @@ impl iroh::address_lookup::AddressLookup for Scripted {
         if endpoint_id != self.id || self.given.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
-        let info = iroh::address_lookup::EndpointInfo::new(self.id).with_ip_addrs(vec![self.addr]);
+        let Some(addr) = self.addr else {
+            return Some(Box::pin(n0_future::stream::pending()));
+        };
+        let info = iroh::address_lookup::EndpointInfo::new(self.id).with_ip_addrs(vec![addr]);
         let item = iroh::address_lookup::Item::new(info, "scripted", None);
         let once = n0_future::stream::iter([Ok(item)]);
         if self.hold {
@@ -674,6 +690,57 @@ async fn an_ordinary_source_keeps_its_address_after_the_referral_expires() {
         other => panic!("the ordinary source's address was dropped with the referral: {other:?}"),
     };
     assert_eq!(within("echo", echo(&conn, b"ordinary")).await, b"ordinary");
+
+    for n in [b, c] {
+        n.shutdown().await;
+    }
+}
+
+/// Expiry stays attached to the referral's address through dial selection,
+/// even while an unrelated lookup run that never named the address is still
+/// in flight (so no new run asks the mesh lookup again). An independently
+/// supplied route to the same address still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_referral_is_not_dialled_while_an_unrelated_lookup_is_pending() {
+    let gone = node(Spec::new(0xd1)).await;
+    let (id, address) = (gone.id(), gone.sockets()[0]);
+    gone.shutdown().await;
+    let b = node(Spec::new(0xd2).extra(Scripted::silent(id))).await;
+
+    let referred_at = Instant::now();
+    b.mesh
+        .lookup()
+        .refer(id, [address], Duration::from_secs(2), referred_at);
+    let down = tokio::time::timeout(
+        Duration::from_secs(45),
+        b.mesh.endpoint().connect(id, ECHO_ALPN),
+    )
+    .await
+    .expect("a dial to a closed socket ends");
+    assert!(down.is_err(), "nothing listens yet");
+    tokio::time::sleep(
+        Duration::from_secs(2).saturating_sub(referred_at.elapsed()) + Duration::from_millis(100),
+    )
+    .await;
+    assert!(b.mesh.lookup().referral(id, Instant::now()).is_none());
+
+    let c = node(Spec::new(0xd1).binds(&[address])).await;
+    let stale = tokio::time::timeout(
+        Duration::from_secs(5),
+        b.mesh.endpoint().connect(id, ECHO_ALPN),
+    )
+    .await;
+    assert!(
+        !matches!(stale, Ok(Ok(_))),
+        "the dial selected an expired referral's address while another lookup was pending"
+    );
+
+    // Control: the same address given by the application reaches C.
+    let given = EndpointAddr::from_parts(id, [TransportAddr::Ip(address)]);
+    let conn = within("given", b.mesh.endpoint().connect(given, ECHO_ALPN))
+        .await
+        .expect("an application-given address answers");
+    assert_eq!(within("echo", echo(&conn, b"given")).await, b"given");
 
     for n in [b, c] {
         n.shutdown().await;
