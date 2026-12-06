@@ -1,0 +1,31 @@
+[package]
+name = "iroh-mesh"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+description = "A small peer layer for iroh: introductions with a bounded dial-back, FIND_PEERS over an XOR table, and an address lookup with one age policy"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The `iroh-mesh-seed` binary.
+seed = ["tokio/rt-multi-thread", "tokio/signal"]
+
+[dependencies]
+iroh = { path = "../iroh", default-features = false, features = ["tls-aws-lc-rs"] }
+n0-future = "0.3"
+rustls = { version = "0.23.33", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1.44.1", default-features = false, features = ["sync", "time", "rt"] }
+tracing = "0.1"
+xor-routing = { path = "../xor-routing" }
+
+[dev-dependencies]
+tokio = { version = "1.44.1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+
+[[bin]]
+name = "iroh-mesh-seed"
+required-features = ["seed"]
