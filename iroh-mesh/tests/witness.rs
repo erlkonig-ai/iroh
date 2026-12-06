@@ -17,6 +17,52 @@ use iroh_mesh::{
 
 const ECHO_ALPN: &[u8] = b"/iroh-mesh-test/echo/1";
 
+/// An ordinary (non-mesh) lookup with a script: for one handle it gives one
+/// address at its first resolve and nothing after. With `hold`, that first
+/// run stays in flight after the address, as a slow or streaming source's would.
+#[derive(Debug, Clone)]
+struct Scripted {
+    id: EndpointId,
+    addr: SocketAddr,
+    hold: bool,
+    given: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Scripted {
+    fn new(id: EndpointId, addr: SocketAddr, hold: bool) -> Self {
+        Self {
+            id,
+            addr,
+            hold,
+            given: Arc::default(),
+        }
+    }
+}
+
+impl iroh::address_lookup::AddressLookup for Scripted {
+    fn resolve(
+        &self,
+        endpoint_id: EndpointId,
+    ) -> Option<
+        n0_future::boxed::BoxStream<
+            Result<iroh::address_lookup::Item, iroh::address_lookup::Error>,
+        >,
+    > {
+        use n0_future::StreamExt;
+        if endpoint_id != self.id || self.given.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let info = iroh::address_lookup::EndpointInfo::new(self.id).with_ip_addrs(vec![self.addr]);
+        let item = iroh::address_lookup::Item::new(info, "scripted", None);
+        let once = n0_future::stream::iter([Ok(item)]);
+        if self.hold {
+            Some(Box::pin(once.chain(n0_future::stream::pending())))
+        } else {
+            Some(Box::pin(once))
+        }
+    }
+}
+
 /// Echoes one stream back.
 #[derive(Debug, Clone)]
 struct Echo;
@@ -58,6 +104,7 @@ struct Spec {
     lifetime: Duration,
     max_dial_backs: usize,
     contacts: Option<PathBuf>,
+    extra: Option<Scripted>,
 }
 
 impl Spec {
@@ -70,6 +117,7 @@ impl Spec {
             lifetime: iroh_mesh::MAX_LIFETIME,
             max_dial_backs: 8,
             contacts: None,
+            extra: None,
         }
     }
     fn willing(mut self) -> Self {
@@ -92,6 +140,10 @@ impl Spec {
         self.max_dial_backs = n;
         self
     }
+    fn extra(mut self, lookup: Scripted) -> Self {
+        self.extra = Some(lookup);
+        self
+    }
     fn contacts(mut self, path: &PathBuf) -> Self {
         self.contacts = Some(path.clone());
         self
@@ -110,6 +162,9 @@ fn key(byte: u8) -> MlDsa44SecretKey {
 async fn node(spec: Spec) -> Node {
     let lookup = MeshLookup::default();
     let mut builder = iroh_mesh::endpoint_builder(key(spec.byte), &lookup).clear_ip_transports();
+    if let Some(extra) = spec.extra.clone() {
+        builder = builder.address_lookup(extra);
+    }
     for bind in &spec.binds {
         builder = builder.bind_addr(*bind).expect("bind address");
     }
@@ -536,6 +591,89 @@ async fn a_dial_authenticates_the_handle_not_the_address() {
     assert!(b.mesh.verified(other).is_none());
     assert!(b.mesh.verified(c.id()).is_none());
     assert!(saved_handles(&saved).is_empty());
+
+    for n in [b, c] {
+        n.shutdown().await;
+    }
+}
+
+/// Overlapping dials: a first dial's lookup run gave an address and is still
+/// in flight when a second dial starts. The second dial keeps that address,
+/// although it never opened, because the run that gave it has not ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_from_a_lookup_run_still_in_flight_stands_for_the_next_dial() {
+    let gone = node(Spec::new(0xb1)).await;
+    let (id, address) = (gone.id(), gone.sockets()[0]);
+    gone.shutdown().await;
+    let b = node(Spec::new(0xb2).extra(Scripted::new(id, address, true))).await;
+
+    // The scripted run gives the address and stays in flight; nothing answers
+    // there yet, and this dial is abandoned.
+    let first = tokio::time::timeout(
+        Duration::from_secs(2),
+        b.mesh.endpoint().connect(id, ECHO_ALPN),
+    )
+    .await;
+    assert!(!matches!(first, Ok(Ok(_))), "nothing listens yet");
+
+    let c = node(Spec::new(0xb1).binds(&[address])).await;
+    let second = tokio::time::timeout(
+        Duration::from_secs(10),
+        b.mesh.endpoint().connect(id, ECHO_ALPN),
+    )
+    .await;
+    let conn = match second {
+        Ok(Ok(conn)) => conn,
+        other => panic!("the in-flight run's address was dropped: {other:?}"),
+    };
+    assert_eq!(
+        within("echo", echo(&conn, b"in flight")).await,
+        b"in flight"
+    );
+
+    for n in [b, c] {
+        n.shutdown().await;
+    }
+}
+
+/// An address that an ordinary source gave once, and that a referral also
+/// named, stands on the ordinary source's word after the referral expires,
+/// although that source does not give it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordinary_source_keeps_its_address_after_the_referral_expires() {
+    let gone = node(Spec::new(0xc1)).await;
+    let (id, address) = (gone.id(), gone.sockets()[0]);
+    gone.shutdown().await;
+    let b = node(Spec::new(0xc2).extra(Scripted::new(id, address, false))).await;
+
+    let referred_at = Instant::now();
+    b.mesh
+        .lookup()
+        .refer(id, [address], Duration::from_secs(2), referred_at);
+    let down = tokio::time::timeout(
+        Duration::from_secs(45),
+        b.mesh.endpoint().connect(id, ECHO_ALPN),
+    )
+    .await
+    .expect("a dial to a closed socket ends");
+    assert!(down.is_err(), "nothing listens yet");
+    tokio::time::sleep(
+        Duration::from_secs(2).saturating_sub(referred_at.elapsed()) + Duration::from_millis(100),
+    )
+    .await;
+    assert!(b.mesh.lookup().referral(id, Instant::now()).is_none());
+
+    let c = node(Spec::new(0xc1).binds(&[address])).await;
+    let again = tokio::time::timeout(
+        Duration::from_secs(10),
+        b.mesh.endpoint().connect(id, ECHO_ALPN),
+    )
+    .await;
+    let conn = match again {
+        Ok(Ok(conn)) => conn,
+        other => panic!("the ordinary source's address was dropped with the referral: {other:?}"),
+    };
+    assert_eq!(within("echo", echo(&conn, b"ordinary")).await, b"ordinary");
 
     for n in [b, c] {
         n.shutdown().await;
