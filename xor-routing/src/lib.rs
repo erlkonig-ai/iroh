@@ -50,8 +50,17 @@ pub const K: usize = 20;
 /// Maximum number of concurrent requests in one iterative lookup by default.
 pub const ALPHA: usize = 3;
 /// The largest supported `k`.
+///
+/// An API policy, not a derived limit: it keeps `256 * k` (the table's and a
+/// lookup's bounds) far from overflow on every target, and far above what the
+/// consumers use (the content DHT and iroh-mesh both use `K` = 20 and carry
+/// route counts in one byte).
 pub const MAX_K: usize = 1024;
 /// The longest supported cooldown or fallback interval.
+///
+/// An API policy, not a derived limit: it keeps `now + interval` representable
+/// for any clock a caller is likely to use, and is far above what the
+/// consumers use (60 s and 10 s).
 pub const MAX_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl Default for Params {
