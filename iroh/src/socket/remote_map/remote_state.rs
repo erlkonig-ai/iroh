@@ -807,6 +807,8 @@ impl State {
                 debug!(?addr, "failed to send datagram on selected_path: {err:#}");
             }
         } else {
+            // Selection among all known paths: lapsed lookup hints are not among them.
+            self.paths.drop_expired_hints(Instant::now());
             trace!(
                 paths = ?self.paths.addrs().collect::<Vec<_>>(),
                 "sending datagram to all known paths",
@@ -853,6 +855,8 @@ impl State {
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
         let addrs = to_transports_addr(self.endpoint_id, addrs);
+        // Addresses whose sources' stated validity has lapsed are not dialled.
+        self.paths.drop_expired_hints(Instant::now());
         // With no selected path and no lookup run in flight, this dial starts a new run
         // (below). What only whole-answer sources gave before, and never opened, stands only
         // if they give it again. A run still in flight is not restarted, so nothing it gave
@@ -918,12 +922,12 @@ impl State {
                     let source = Source::AddressLookup {
                         name: item.provenance().to_string(),
                     };
-                    if item.is_whole_answer() {
-                        self.paths.note_whole_answer_source(source.clone());
-                    }
+                    self.paths
+                        .set_whole_answer_source(source.clone(), item.is_whole_answer());
+                    let valid_until = item.validity().map(|valid_for| Instant::now() + valid_for);
                     let addrs =
                         to_transports_addr(self.endpoint_id, item.into_endpoint_addr().addrs);
-                    self.paths.insert_multiple(addrs, source);
+                    self.paths.insert_lookup_answer(addrs, source, valid_until);
                 }
             }
         }

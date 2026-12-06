@@ -156,11 +156,67 @@ impl RemotePathState {
         self.prune_paths();
     }
 
-    /// Notes that `source` gives whole answers, see [`Item::whole_answer`].
+    /// Records whether `source` gives whole answers, as its latest item says, see
+    /// [`Item::whole_answer`].
     ///
     /// [`Item::whole_answer`]: crate::address_lookup::Item::whole_answer
-    pub(super) fn note_whole_answer_source(&mut self, source: Source) {
-        self.whole_answer_sources.insert(source);
+    pub(super) fn set_whole_answer_source(&mut self, source: Source, whole: bool) {
+        if whole {
+            self.whole_answer_sources.insert(source);
+        } else {
+            self.whole_answer_sources.remove(&source);
+        }
+    }
+
+    /// Inserts a lookup answer's addresses for `source`, standing until `valid_until` if
+    /// the answer stated a validity, else without one.
+    pub(super) fn insert_lookup_answer(
+        &mut self,
+        addrs: impl Iterator<Item = transports::Addr>,
+        source: Source,
+        valid_until: Option<Instant>,
+    ) {
+        let addrs: Vec<_> = addrs.collect();
+        self.insert_multiple(addrs.iter().cloned(), source.clone());
+        for addr in &addrs {
+            if let Some(state) = self.paths.get_mut(addr) {
+                match valid_until {
+                    Some(until) => {
+                        state.valid_until.insert(source.clone(), until);
+                    }
+                    None => {
+                        state.valid_until.remove(&source);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Withdraws, from paths that never opened, every source whose stated validity ended
+    /// at or before `now`, and forgets such a path once no source names it.
+    ///
+    /// Paths that are or were open, and sources with no stated validity, are kept.
+    pub(super) fn drop_expired_hints(&mut self, now: Instant) {
+        self.paths.retain(|addr, state| {
+            if matches!(state.status, PathStatus::Open | PathStatus::Inactive(_)) {
+                return true;
+            }
+            let lapsed: Vec<Source> = state
+                .valid_until
+                .iter()
+                .filter(|(_, until)| **until <= now)
+                .map(|(source, _)| source.clone())
+                .collect();
+            for source in lapsed {
+                state.valid_until.remove(&source);
+                state.sources.remove(&source);
+            }
+            let keep = !state.sources.is_empty();
+            if !keep {
+                trace!(?addr, "forgetting a lookup hint whose validity ended");
+            }
+            keep
+        });
     }
 
     /// Forgets the addresses that only whole-answer lookup sources gave and that were never
@@ -259,6 +315,8 @@ pub(super) struct PathState {
     /// We keep track of only the latest [`Instant`] for each [`Source`], keeping the size
     /// of the map of sources down to one entry per type of source.
     pub(super) sources: HashMap<Source, Instant>,
+    /// Until when a source's word for this path stands, for sources that stated it.
+    pub(super) valid_until: HashMap<Source, Instant>,
     /// The usability status of this path.
     pub(super) status: PathStatus,
 }
@@ -357,6 +415,7 @@ mod tests {
     fn path_state_inactive(closed: Instant) -> PathState {
         PathState {
             sources: HashMap::new(),
+            valid_until: HashMap::new(),
             status: PathStatus::Inactive(closed),
         }
     }
@@ -364,6 +423,7 @@ mod tests {
     fn path_state_unusable() -> PathState {
         PathState {
             sources: HashMap::new(),
+            valid_until: HashMap::new(),
             status: PathStatus::Unusable,
         }
     }
@@ -591,7 +651,7 @@ mod tests {
         let hints = Source::AddressLookup {
             name: "hints".to_string(),
         };
-        state.note_whole_answer_source(whole.clone());
+        state.set_whole_answer_source(whole.clone(), true);
         // Only the whole-answer source, never opened: unknown and unusable go.
         state.insert_multiple([ip_addr(1), ip_addr(2)].into_iter(), whole.clone());
         state.paths.get_mut(&ip_addr(2)).unwrap().status = PathStatus::Unusable;
@@ -616,6 +676,59 @@ mod tests {
         let mut expected: Vec<_> = (3..=8).map(ip_addr).collect();
         expected.sort();
         assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn a_lapsed_source_is_withdrawn_and_its_lone_unopened_path_forgotten() {
+        let mut state = RemotePathState::new(Default::default());
+        let lapsing = Source::AddressLookup {
+            name: "lapsing".to_string(),
+        };
+        let lasting = Source::AddressLookup {
+            name: "lasting".to_string(),
+        };
+        let now = Instant::now();
+        let until = now + Duration::from_secs(10);
+        // Only the lapsing source, never opened: forgotten at its end, not before.
+        state.insert_lookup_answer([ip_addr(1)].into_iter(), lapsing.clone(), Some(until));
+        // Also a source with no stated validity: kept, without the lapsed source.
+        state.insert_lookup_answer([ip_addr(2)].into_iter(), lapsing.clone(), Some(until));
+        state.insert_lookup_answer([ip_addr(2)].into_iter(), lasting.clone(), None);
+        // Only the lapsing source but open, or once open: kept.
+        state.insert_lookup_answer(
+            [ip_addr(3), ip_addr(4)].into_iter(),
+            lapsing.clone(),
+            Some(until),
+        );
+        state.paths.get_mut(&ip_addr(3)).unwrap().status = PathStatus::Open;
+        state.paths.get_mut(&ip_addr(4)).unwrap().status = PathStatus::Inactive(now);
+        // Restated later by its source without a validity: kept.
+        state.insert_lookup_answer([ip_addr(5)].into_iter(), lapsing.clone(), Some(until));
+        state.insert_lookup_answer([ip_addr(5)].into_iter(), lapsing.clone(), None);
+
+        state.drop_expired_hints(until - Duration::from_millis(1));
+        assert_eq!(state.addrs().count(), 5, "nothing lapses before its end");
+        state.drop_expired_hints(until);
+        let mut kept: Vec<_> = state.addrs().cloned().collect();
+        kept.sort();
+        let mut expected: Vec<_> = (2..=5).map(ip_addr).collect();
+        expected.sort();
+        assert_eq!(kept, expected);
+        assert!(!state.paths[&ip_addr(2)].sources.contains_key(&lapsing));
+        assert!(state.paths[&ip_addr(2)].sources.contains_key(&lasting));
+    }
+
+    #[test]
+    fn an_unmarked_item_makes_its_provenance_a_hint_source_again() {
+        let mut state = RemotePathState::new(Default::default());
+        let source = Source::AddressLookup {
+            name: "shared".to_string(),
+        };
+        state.set_whole_answer_source(source.clone(), true);
+        state.insert_multiple([ip_addr(1)].into_iter(), source.clone());
+        state.set_whole_answer_source(source.clone(), false);
+        state.forget_unconfirmed_whole_answer_hints();
+        assert_eq!(state.addrs().count(), 1);
     }
 
     #[test]

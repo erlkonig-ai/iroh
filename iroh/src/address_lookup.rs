@@ -382,6 +382,8 @@ pub struct Item {
     last_updated: Option<u64>,
     /// Whether the source answers every resolve in full, see [`Item::whole_answer`].
     whole_answer: bool,
+    /// How long the addresses stand on this source's word, see [`Item::valid_for`].
+    valid_for: Option<std::time::Duration>,
 }
 
 impl Item {
@@ -396,7 +398,25 @@ impl Item {
             provenance,
             last_updated,
             whole_answer: false,
+            valid_for: None,
         }
+    }
+
+    /// States how long this item's addresses stand on its source's word, from when the
+    /// endpoint receives the item.
+    ///
+    /// Past that, an address that never opened a path and that no other source names (or
+    /// whose other sources have also lapsed) is not dialled, also while some other lookup
+    /// run is still in flight. A later item from the same source restates it. Items without
+    /// a stated validity stand until pruned or withdrawn, as before.
+    pub fn valid_for(mut self, valid_for: std::time::Duration) -> Self {
+        self.valid_for = Some(valid_for);
+        self
+    }
+
+    /// How long this item's addresses stand, if stated, see [`Item::valid_for`].
+    pub fn validity(&self) -> Option<std::time::Duration> {
+        self.valid_for
     }
 
     /// Marks this item as its source's whole current answer for the endpoint.
@@ -404,8 +424,14 @@ impl Item {
     /// A source that marks its items so answers every resolve with every address it
     /// currently vouches for, and with none it stopped vouching for. An address such a
     /// source gave, that never opened a path and that no other source gave, is then not
-    /// dialled again unless the source gives it again: a new dial asks the source anew.
-    /// Items not so marked are hints that stand until pruned, as before.
+    /// dialled again unless the source gives it again: a new dial with no lookup run in
+    /// flight asks the source anew. Items not so marked are hints that stand until pruned,
+    /// as before.
+    ///
+    /// Sources are told apart by their [provenance](Item::provenance): a service that marks
+    /// whole answers must use a provenance no differently behaving service uses, and mark
+    /// every item it gives. The latest item from a provenance decides; an unmarked one makes
+    /// it a hint source again.
     pub fn whole_answer(mut self) -> Self {
         self.whole_answer = true;
         self

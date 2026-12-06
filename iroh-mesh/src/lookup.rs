@@ -11,11 +11,14 @@
 //!   complete: a newer one replaces it, never merges with it. Referrals are
 //!   bounded per handle ([`MAX_ADDRS`]) and in total.
 //!
-//! Its answers are whole answers (`Item::whole_answer`): each resolve gives
-//! every address the lookup vouches for now, so an address it gave before that
-//! never opened a path, and that no other source gave, is not dialled again
-//! unless it is given again. An expired referral is thus not dialled from the
-//! transport's cache.
+//! Each source answers under its own provenance ([`PROVENANCE_PINNED`],
+//! [`PROVENANCE_SAVED`], [`PROVENANCE_REFERRAL`]), so the transport never
+//! conflates them. Every answer is a whole answer (`Item::whole_answer`): each
+//! resolve gives every address the source vouches for now. Saved contacts and
+//! referrals also state how long they stand (`Item::valid_for`), and the
+//! transport does not dial a never-opened address past that unless another
+//! source names it. An expired referral is thus not dialled from the
+//! transport's cache, even while some other lookup run is still in flight.
 //!
 //! Nothing here authorizes anything: every dial still authenticates the
 //! handle in TLS.
@@ -32,8 +35,23 @@ use n0_future::boxed::BoxStream;
 use crate::MAX_ADDRS;
 use crate::contacts::{Contact, freshest};
 
-/// The provenance iroh records for this lookup's addresses.
-pub const PROVENANCE: &str = "iroh-mesh";
+/// The provenance of pinned contacts' answers.
+pub const PROVENANCE_PINNED: &str = "iroh-mesh/pinned";
+/// The provenance of saved contacts' answers.
+pub const PROVENANCE_SAVED: &str = "iroh-mesh/saved";
+/// The provenance of referrals' answers.
+pub const PROVENANCE_REFERRAL: &str = "iroh-mesh/referral";
+
+/// One source's answer for one handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// Which of the three sources.
+    pub provenance: &'static str,
+    /// Its addresses, 1 to [`MAX_ADDRS`].
+    pub addrs: Vec<SocketAddr>,
+    /// How long they stand from now; `None` for pinned contacts.
+    pub valid_for: Option<Duration>,
+}
 
 /// How long a saved contact stays usable after it was observed.
 pub const SAVED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -193,30 +211,50 @@ impl MeshLookup {
         self.lock().referrals.len()
     }
 
-    /// Every address this lookup gives for `id` at (`now`, `wall`): pinned,
-    /// then saved if fresh, then referred if live, deduplicated.
-    pub fn addrs(&self, id: EndpointId, now: Instant, wall: SystemTime) -> Vec<SocketAddr> {
+    /// Each source's live answer for `id` at (`now`, `wall`): pinned, then saved if
+    /// fresh, then referred if live, each with how long it still stands.
+    pub fn answers(&self, id: EndpointId, now: Instant, wall: SystemTime) -> Vec<Answer> {
         let mut inner = self.lock();
         let mut out = Vec::new();
         if let Some(pinned) = inner.pinned.get(&id) {
-            out.extend(pinned.iter().copied());
+            out.push(Answer {
+                provenance: PROVENANCE_PINNED,
+                addrs: pinned.clone(),
+                valid_for: None,
+            });
         }
         if let Some((addr, observed)) = inner.saved.get(&id)
             && fresh(*observed, wall, inner.saved_max_age)
         {
-            out.push(*addr);
+            let age = wall.duration_since(*observed).unwrap_or(Duration::ZERO);
+            out.push(Answer {
+                provenance: PROVENANCE_SAVED,
+                addrs: vec![*addr],
+                valid_for: Some(inner.saved_max_age.saturating_sub(age)),
+            });
         }
         match inner.referrals.get(&id) {
-            Some(r) if r.until > now => out.extend(r.addrs.iter().copied()),
+            Some(r) if r.until > now => out.push(Answer {
+                provenance: PROVENANCE_REFERRAL,
+                addrs: r.addrs.clone(),
+                valid_for: Some(r.until - now),
+            }),
             Some(_) => {
                 inner.referrals.remove(&id);
             }
             None => {}
         }
-        let mut unique = Vec::with_capacity(out.len());
-        for addr in out {
-            if !unique.contains(&addr) {
-                unique.push(addr);
+        out
+    }
+
+    /// Every address this lookup gives for `id` at (`now`, `wall`), deduplicated.
+    pub fn addrs(&self, id: EndpointId, now: Instant, wall: SystemTime) -> Vec<SocketAddr> {
+        let mut unique = Vec::new();
+        for answer in self.answers(id, now, wall) {
+            for addr in answer.addrs {
+                if !unique.contains(&addr) {
+                    unique.push(addr);
+                }
             }
         }
         unique
@@ -247,13 +285,22 @@ fn note_saved(saved: &mut HashMap<EndpointId, (SocketAddr, SystemTime)>, contact
 
 impl AddressLookup for MeshLookup {
     fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
-        let addrs = self.addrs(endpoint_id, Instant::now(), SystemTime::now());
-        if addrs.is_empty() {
+        let answers = self.answers(endpoint_id, Instant::now(), SystemTime::now());
+        if answers.is_empty() {
             return None;
         }
-        let info = EndpointInfo::new(endpoint_id).with_ip_addrs(addrs);
-        let item = Item::new(info, PROVENANCE, None).whole_answer();
-        Some(Box::pin(n0_future::stream::iter([Ok(item)])))
+        let items: Vec<_> = answers
+            .into_iter()
+            .map(|answer| {
+                let info = EndpointInfo::new(endpoint_id).with_ip_addrs(answer.addrs);
+                let item = Item::new(info, answer.provenance, None).whole_answer();
+                Ok(match answer.valid_for {
+                    Some(valid_for) => item.valid_for(valid_for),
+                    None => item,
+                })
+            })
+            .collect();
+        Some(Box::pin(n0_future::stream::iter(items)))
     }
 }
 
@@ -380,6 +427,40 @@ mod tests {
         assert!(
             lookup.referral(id(4), now).is_some(),
             "the newest stays even if shortest"
+        );
+    }
+
+    #[test]
+    fn each_source_answers_apart_with_its_remaining_validity() {
+        let lookup = MeshLookup::new(Duration::from_secs(100), 8);
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        lookup.pin(id(1), [at("8.8.8.8:1")]);
+        lookup.note_reached(Contact {
+            id: id(1),
+            addr: at("8.8.8.8:2"),
+            observed: wall - Duration::from_secs(30),
+        });
+        lookup.refer(id(1), [at("8.8.8.8:3")], Duration::from_secs(5), now);
+        assert_eq!(
+            lookup.answers(id(1), now + Duration::from_secs(1), wall),
+            vec![
+                Answer {
+                    provenance: PROVENANCE_PINNED,
+                    addrs: vec![at("8.8.8.8:1")],
+                    valid_for: None
+                },
+                Answer {
+                    provenance: PROVENANCE_SAVED,
+                    addrs: vec![at("8.8.8.8:2")],
+                    valid_for: Some(Duration::from_secs(70))
+                },
+                Answer {
+                    provenance: PROVENANCE_REFERRAL,
+                    addrs: vec![at("8.8.8.8:3")],
+                    valid_for: Some(Duration::from_secs(4))
+                },
+            ]
         );
     }
 
