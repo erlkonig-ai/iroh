@@ -107,6 +107,16 @@ impl MlDsa44SecretKey {
         })
     }
 
+    /// Takes an already loaded ML-DSA-44 key pair, such as the one inside
+    /// triblespace-core's `Signer::MlDsa44`, so a key file validated there serves
+    /// as the endpoint identity without exporting its seed.
+    ///
+    /// A pair of any other parameter set is refused.
+    pub fn from_key_pair(pair: PqdsaKeyPair) -> Result<Self, MlDsa44KeyError> {
+        let _ = pair;
+        Err(MlDsa44KeyError)
+    }
+
     /// Generates a fresh key pair.
     pub fn generate() -> Result<Self, MlDsa44KeyError> {
         Self::from_seed(&rand::random())
@@ -131,5 +141,32 @@ impl MlDsa44SecretKey {
             .map_err(|_| MlDsa44KeyError)?;
         signature.truncate(len);
         Ok(signature)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_lc_rs::signature::{ML_DSA_65_SIGNING, ML_DSA_87_SIGNING};
+
+    use super::*;
+
+    #[test]
+    fn a_loaded_ml_dsa_44_pair_is_the_same_key() {
+        let pair = PqdsaKeyPair::generate(&ML_DSA_44_SIGNING).unwrap();
+        let public = pair.public_key().as_ref().to_vec();
+        let key = MlDsa44SecretKey::from_key_pair(pair).expect("an ML-DSA-44 pair");
+        assert_eq!(key.public_key_bytes(), public.as_slice());
+        assert_eq!(
+            key.endpoint_id(),
+            EndpointId::from_raw(IdentityScheme::MlDsa44.key_handle(&public))
+        );
+    }
+
+    #[test]
+    fn a_pair_of_another_parameter_set_is_refused() {
+        for algorithm in [&ML_DSA_65_SIGNING, &ML_DSA_87_SIGNING] {
+            let pair = PqdsaKeyPair::generate(algorithm).unwrap();
+            assert!(MlDsa44SecretKey::from_key_pair(pair).is_err());
+        }
     }
 }
