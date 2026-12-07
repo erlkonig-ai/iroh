@@ -95,13 +95,27 @@ impl Request {
 
     /// The request's bytes.
     pub fn encode(&self) -> [u8; REQUEST_LEN] {
-        [0u8; REQUEST_LEN] // red stub
+        let mut out = [0u8; REQUEST_LEN];
+        out[0] = self.op();
+        if let Request::Connect(target) = self {
+            out[1..].copy_from_slice(target);
+        }
+        out
     }
 
     /// A whole request stream body.
     pub fn decode(body: &[u8]) -> Result<Self, WireError> {
-        let _ = body;
-        Err(WireError::Op) // red stub
+        if body.len() != REQUEST_LEN {
+            return Err(WireError::Length);
+        }
+        let mut target = [0u8; 32];
+        target.copy_from_slice(&body[1..]);
+        match body[0] {
+            OP_REGISTER if target == [0u8; 32] => Ok(Request::Register),
+            OP_REGISTER => Err(WireError::Padding),
+            OP_CONNECT => Ok(Request::Connect(target)),
+            _ => Err(WireError::Op),
+        }
     }
 }
 
@@ -151,13 +165,31 @@ pub struct Response {
 impl Response {
     /// The response's bytes.
     pub fn encode(&self) -> Result<[u8; RESPONSE_LEN], WireError> {
-        Err(WireError::Op) // red stub
+        if (self.status == Status::Ok) != self.addr.is_some() {
+            return Err(WireError::AddrCount);
+        }
+        let mut out = [0u8; RESPONSE_LEN];
+        out[0] = self.op;
+        out[1] = self.status as u8;
+        out[2..].copy_from_slice(&encode_addr_slot(self.addr.as_ref())?);
+        Ok(out)
     }
 
     /// A whole response stream body.
     pub fn decode(body: &[u8]) -> Result<Self, WireError> {
-        let _ = (body, Status::from_byte(0));
-        Err(WireError::Op) // red stub
+        if body.len() != RESPONSE_LEN {
+            return Err(WireError::Length);
+        }
+        let op = body[0];
+        if op != OP_REGISTER && op != OP_CONNECT {
+            return Err(WireError::Op);
+        }
+        let status = Status::from_byte(body[1])?;
+        let addr = decode_addr_slot(&body[2..])?;
+        if (status == Status::Ok) != addr.is_some() {
+            return Err(WireError::AddrCount);
+        }
+        Ok(Response { op, status, addr })
     }
 }
 
@@ -173,13 +205,21 @@ pub struct Punch {
 impl Punch {
     /// The PUNCH's bytes.
     pub fn encode(&self) -> Result<[u8; PUNCH_LEN], WireError> {
-        Err(WireError::Op) // red stub
+        let mut out = [0u8; PUNCH_LEN];
+        out[..32].copy_from_slice(&self.peer);
+        out[32..].copy_from_slice(&encode_addr_slot(Some(&self.addr))?);
+        Ok(out)
     }
 
     /// A whole PUNCH stream body.
     pub fn decode(body: &[u8]) -> Result<Self, WireError> {
-        let _ = body;
-        Err(WireError::Op) // red stub
+        if body.len() != PUNCH_LEN {
+            return Err(WireError::Length);
+        }
+        let mut peer = [0u8; 32];
+        peer.copy_from_slice(&body[..32]);
+        let addr = decode_addr_slot(&body[32..])?.ok_or(WireError::AddrCount)?;
+        Ok(Punch { peer, addr })
     }
 }
 
@@ -333,8 +373,40 @@ impl Rendezvous {
         &self,
         introducer: impl Into<EndpointAddr>,
     ) -> Result<Registration, MeshError> {
-        let _ = introducer;
-        Err(MeshError::Unreachable) // red stub
+        let conn = self.dial(introducer, RENDEZVOUS_ALPN).await?;
+        let response = match self.exchange(&conn, Request::Register).await {
+            Ok(response) => response,
+            Err(e) => {
+                conn.close(VarInt::from_u32(0), b"refused");
+                return Err(e);
+            }
+        };
+        let observed = response.addr.expect("an Ok response carries its address");
+        let punched = Arc::new(AtomicUsize::new(0));
+        let task = {
+            let this = self.clone();
+            let conn = conn.clone();
+            let punched = punched.clone();
+            tokio::spawn(async move {
+                while let Ok(recv) = conn.accept_uni().await {
+                    let this = this.clone();
+                    let punched = punched.clone();
+                    tokio::spawn(async move {
+                        if let Some(punch) = this.read_punch(recv).await
+                            && this.punch(punch).await
+                        {
+                            punched.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            })
+        };
+        Ok(Registration {
+            observed,
+            conn,
+            punched,
+            task,
+        })
     }
 
     async fn read_punch(&self, mut recv: RecvStream) -> Option<Punch> {
@@ -391,8 +463,18 @@ impl Rendezvous {
         target: EndpointId,
         alpn: &[u8],
     ) -> Result<Connection, MeshError> {
-        let _ = (introducer, target, alpn);
-        Err(MeshError::Unreachable) // red stub
+        let conn = self.dial(introducer, RENDEZVOUS_ALPN).await?;
+        let response = self
+            .exchange(&conn, Request::Connect(*target.as_bytes()))
+            .await;
+        conn.close(VarInt::from_u32(0), b"done");
+        let response = response?;
+        let addr = response
+            .addr
+            .and_then(|a| self.inner.config.scope.admit(a))
+            .ok_or(MeshError::Unreachable)?;
+        let to = EndpointAddr::from_parts(target, [TransportAddr::Ip(addr)]);
+        self.dial(to, alpn).await
     }
 
     async fn serve(&self, conn: &Connection, mut send: SendStream, mut recv: RecvStream) {
@@ -430,8 +512,50 @@ impl Rendezvous {
     }
 
     async fn answer(&self, conn: &Connection, request: Request) -> Result<SocketAddr, Status> {
-        let _ = (conn, request);
-        Err(Status::NotOffered) // red stub
+        let config = &self.inner.config;
+        if !config.accept_registrations {
+            return Err(Status::NotOffered);
+        }
+        let id = conn.remote_id();
+        let observed = direct_addr(conn)
+            .and_then(|a| config.scope.admit(a))
+            .ok_or(Status::Ineligible)?;
+        match request {
+            Request::Register => {
+                let mut held = self.held();
+                if !held.contains_key(&id) && held.len() >= config.max_registrations {
+                    return Err(Status::Busy);
+                }
+                held.insert(
+                    id,
+                    Held {
+                        conn: conn.clone(),
+                        observed,
+                    },
+                );
+                Ok(observed)
+            }
+            Request::Connect(target) => {
+                let target = EndpointId::from_raw(target);
+                if target == id {
+                    return Err(Status::NotRegistered);
+                }
+                let (held, target_addr) = {
+                    let held = self.held();
+                    let entry = held.get(&target).ok_or(Status::NotRegistered)?;
+                    (entry.conn.clone(), entry.observed)
+                };
+                let punch = Punch {
+                    peer: *id.as_bytes(),
+                    addr: observed,
+                };
+                if !self.push(&held, punch).await {
+                    self.forget(target, &held);
+                    return Err(Status::PushFailed);
+                }
+                Ok(target_addr)
+            }
+        }
     }
 
     async fn push(&self, held: &Connection, punch: Punch) -> bool {
