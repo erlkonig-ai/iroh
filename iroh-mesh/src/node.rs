@@ -82,6 +82,8 @@ pub enum MeshError {
     Refused(Status),
     /// No route to the target was found.
     Unreachable,
+    /// The introducer refused a rendezvous request.
+    RendezvousRefused(crate::rendezvous::Status),
 }
 
 impl fmt::Display for MeshError {
@@ -93,6 +95,7 @@ impl fmt::Display for MeshError {
             MeshError::Wire(e) => write!(f, "{e}"),
             MeshError::Refused(s) => write!(f, "refused: {s:?}"),
             MeshError::Unreachable => write!(f, "no route found"),
+            MeshError::RendezvousRefused(s) => write!(f, "rendezvous refused: {s:?}"),
         }
     }
 }

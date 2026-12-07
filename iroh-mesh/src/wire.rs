@@ -161,24 +161,7 @@ impl Response {
             out.extend_from_slice(&(entry.remaining.as_millis() as u32).to_be_bytes());
             out.push(entry.addrs.len() as u8);
             for slot in 0..MAX_ADDRS {
-                let mut bytes = [0u8; ADDR_SLOT_LEN];
-                if let Some(addr) = entry.addrs.get(slot) {
-                    if addr.port() == 0 {
-                        return Err(WireError::Port);
-                    }
-                    match addr.ip() {
-                        IpAddr::V4(v4) => {
-                            bytes[0] = 4;
-                            bytes[1..5].copy_from_slice(&v4.octets());
-                        }
-                        IpAddr::V6(v6) => {
-                            bytes[0] = 6;
-                            bytes[1..17].copy_from_slice(&v6.octets());
-                        }
-                    }
-                    bytes[17..].copy_from_slice(&addr.port().to_be_bytes());
-                }
-                out.extend_from_slice(&bytes);
+                out.extend_from_slice(&encode_addr_slot(entry.addrs.get(slot))?);
             }
         }
         Ok(out)
@@ -222,25 +205,7 @@ impl Response {
                     }
                     continue;
                 }
-                let port = u16::from_be_bytes([bytes[17], bytes[18]]);
-                if port == 0 {
-                    return Err(WireError::Port);
-                }
-                let ip = match bytes[0] {
-                    4 => {
-                        if bytes[5..17].iter().any(|b| *b != 0) {
-                            return Err(WireError::Padding);
-                        }
-                        IpAddr::V4(Ipv4Addr::new(bytes[1], bytes[2], bytes[3], bytes[4]))
-                    }
-                    6 => {
-                        let mut octets = [0u8; 16];
-                        octets.copy_from_slice(&bytes[1..17]);
-                        IpAddr::V6(Ipv6Addr::from(octets))
-                    }
-                    _ => return Err(WireError::Family),
-                };
-                addrs.push(SocketAddr::new(ip, port));
+                addrs.push(decode_addr_slot(bytes)?.ok_or(WireError::Port)?);
             }
             entries.push(Entry {
                 id,
@@ -257,6 +222,61 @@ impl Response {
             entries,
         })
     }
+}
+
+/// One address slot's bytes; an unused slot (`None`) is all zero.
+pub(crate) fn encode_addr_slot(
+    addr: Option<&SocketAddr>,
+) -> Result<[u8; ADDR_SLOT_LEN], WireError> {
+    let mut bytes = [0u8; ADDR_SLOT_LEN];
+    let Some(addr) = addr else {
+        return Ok(bytes);
+    };
+    if addr.port() == 0 {
+        return Err(WireError::Port);
+    }
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            bytes[0] = 4;
+            bytes[1..5].copy_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            bytes[0] = 6;
+            bytes[1..17].copy_from_slice(&v6.octets());
+        }
+    }
+    bytes[17..].copy_from_slice(&addr.port().to_be_bytes());
+    Ok(bytes)
+}
+
+/// One address slot: `None` for an all-zero (unused) slot. Any other slot
+/// must hold a nonzero port and family 4 (with zero padding) or 6.
+pub(crate) fn decode_addr_slot(bytes: &[u8]) -> Result<Option<SocketAddr>, WireError> {
+    if bytes.len() != ADDR_SLOT_LEN {
+        return Err(WireError::Length);
+    }
+    if bytes.iter().all(|b| *b == 0) {
+        return Ok(None);
+    }
+    let port = u16::from_be_bytes([bytes[17], bytes[18]]);
+    if port == 0 {
+        return Err(WireError::Port);
+    }
+    let ip = match bytes[0] {
+        4 => {
+            if bytes[5..17].iter().any(|b| *b != 0) {
+                return Err(WireError::Padding);
+            }
+            IpAddr::V4(Ipv4Addr::new(bytes[1], bytes[2], bytes[3], bytes[4]))
+        }
+        6 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&bytes[1..17]);
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+        _ => return Err(WireError::Family),
+    };
+    Ok(Some(SocketAddr::new(ip, port)))
 }
 
 /// A malformed request or response.

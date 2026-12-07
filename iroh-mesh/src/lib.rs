@@ -9,6 +9,10 @@
 //! its endpoint dials through. Where it reached a peer itself, it keeps as a
 //! saved contact in a [`ContactStore`].
 //!
+//! Two nodes behind NATs that cannot dial each other cold meet through
+//! [`Rendezvous`]: an introducer both already reach passes each the other's
+//! observed address, and both dial at once. The introducer forwards nothing.
+//!
 //! The crate knows no application protocol: an application dials its own ALPN
 //! through [`Mesh::reach`] or the endpoint, and the mesh only supplies
 //! addresses. Every dial authenticates the handle in TLS; nothing the mesh
@@ -24,6 +28,7 @@ mod hex;
 pub mod invite;
 pub mod lookup;
 pub mod node;
+pub mod rendezvous;
 pub mod scope;
 pub mod table;
 pub mod wire;
@@ -32,6 +37,7 @@ pub use contacts::{Contact, ContactStore, FileContactStore, NoContacts, Reached}
 pub use invite::Invite;
 pub use lookup::MeshLookup;
 pub use node::{Introduced, Mesh, MeshConfig, MeshError};
+pub use rendezvous::{RENDEZVOUS_ALPN, Registration, Rendezvous, RendezvousConfig};
 pub use scope::Scope;
 
 /// The mesh protocol's ALPN.
