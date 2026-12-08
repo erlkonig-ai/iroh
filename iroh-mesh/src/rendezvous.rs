@@ -452,27 +452,37 @@ impl Rendezvous {
         }
     }
 
-    /// Reach `target`, registered with `introducer`, on `alpn`: the
-    /// introducer passes the target this node's observed address and tells
-    /// it to dial now, and this node dials the target at the target's
-    /// observed address. The connection is direct; the introducer carries
-    /// none of it.
+    /// Ask `introducer` to introduce this node to `target`: the introducer
+    /// passes the target this node's observed address and tells it to dial
+    /// now, then answers with the target's observed address, which this
+    /// returns once it is in scope. Dial it at once; [`Self::connect_via`]
+    /// does both.
+    pub async fn ask(
+        &self,
+        introducer: impl Into<EndpointAddr>,
+        target: EndpointId,
+    ) -> Result<SocketAddr, MeshError> {
+        let conn = self.dial(introducer, RENDEZVOUS_ALPN).await?;
+        let response = self
+            .exchange(&conn, Request::Connect(*target.as_bytes()))
+            .await;
+        conn.close(VarInt::from_u32(0), b"done");
+        response?
+            .addr
+            .and_then(|a| self.inner.config.scope.admit(a))
+            .ok_or(MeshError::Unreachable)
+    }
+
+    /// Reach `target`, registered with `introducer`, on `alpn`: [`Self::ask`],
+    /// then dial the target at its observed address. The connection is
+    /// direct; the introducer carries none of it.
     pub async fn connect_via(
         &self,
         introducer: impl Into<EndpointAddr>,
         target: EndpointId,
         alpn: &[u8],
     ) -> Result<Connection, MeshError> {
-        let conn = self.dial(introducer, RENDEZVOUS_ALPN).await?;
-        let response = self
-            .exchange(&conn, Request::Connect(*target.as_bytes()))
-            .await;
-        conn.close(VarInt::from_u32(0), b"done");
-        let response = response?;
-        let addr = response
-            .addr
-            .and_then(|a| self.inner.config.scope.admit(a))
-            .ok_or(MeshError::Unreachable)?;
+        let addr = self.ask(introducer, target).await?;
         let to = EndpointAddr::from_parts(target, [TransportAddr::Ip(addr)]);
         self.dial(to, alpn).await
     }

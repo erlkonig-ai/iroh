@@ -149,6 +149,30 @@ async fn two_peers_meet_through_an_introducer_and_keep_talking_after_it_leaves()
     c.router.shutdown().await.ok();
 }
 
+/// The introducer answers a CONNECT with the address it observed the target
+/// at, never another, and tells the target to dial the requester. On
+/// loopback the target's punch alone would already teach the requester the
+/// right address, so the connection test above cannot see a wrong answer;
+/// this one asks without dialling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_is_the_targets_observed_address() {
+    let i = node(41, true).await;
+    let c = node(43, false).await;
+    let b = node(42, false).await;
+    let registration = within("register", c.rendezvous.register(i.addr()))
+        .await
+        .expect("C registers");
+    let answer = within("ask", b.rendezvous.ask(i.addr(), c.id()))
+        .await
+        .expect("I answers for C");
+    assert_eq!(answer, c.socket(), "the answer is where I observed C");
+    eventually("C's punch toward B", || registration.punched() == 1).await;
+    drop(registration);
+    for n in [i, b, c] {
+        n.router.shutdown().await.ok();
+    }
+}
+
 /// A CONNECT for a peer that holds no registration is refused, and nothing
 /// is dialled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
