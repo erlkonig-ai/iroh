@@ -113,8 +113,12 @@ impl MlDsa44SecretKey {
     ///
     /// A pair of any other parameter set is refused.
     pub fn from_key_pair(pair: PqdsaKeyPair) -> Result<Self, MlDsa44KeyError> {
-        let _ = pair;
-        Err(MlDsa44KeyError)
+        if *pair.algorithm() != ML_DSA_44_SIGNING {
+            return Err(MlDsa44KeyError);
+        }
+        Ok(Self {
+            pair: Arc::new(pair),
+        })
     }
 
     /// Generates a fresh key pair.
