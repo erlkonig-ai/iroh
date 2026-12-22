@@ -1,8 +1,9 @@
 //! `iroh-mesh-seed --identity <file> --bind <ip:port> [--bind <ip6:port>] [--loopback-scope]`
 //!
-//! A mesh seed: it accepts introductions, dials back only to verify them, and
-//! answers FIND_PEERS. Relays are off; there is no DNS, pkarr or mDNS; the only
-//! protocol is the mesh ALPN. The identity file holds a 32-byte ML-DSA-44 seed
+//! A mesh seed: it accepts introductions, dials back only to verify them,
+//! answers FIND_PEERS, and holds rendezvous registrations for zero-forwarding
+//! NAT hole-punching. Relays are off; there is no DNS, pkarr or mDNS; it serves
+//! only the mesh and rendezvous ALPNs. The identity file holds a 32-byte ML-DSA-44 seed
 //! as 64 hex digits; it is created (mode 0600) when missing. The seed prints
 //! its invite line and runs until interrupted.
 
@@ -13,7 +14,10 @@ use std::sync::Arc;
 
 use iroh::MlDsa44SecretKey;
 use iroh::protocol::Router;
-use iroh_mesh::{Invite, MESH_ALPN, Mesh, MeshConfig, MeshLookup, NoContacts, Scope};
+use iroh_mesh::{
+    Invite, MESH_ALPN, Mesh, MeshConfig, MeshLookup, NoContacts, RENDEZVOUS_ALPN, Rendezvous,
+    RendezvousConfig, Scope,
+};
 
 struct Args {
     identity: PathBuf,
@@ -153,8 +157,17 @@ async fn main() -> ExitCode {
         ..MeshConfig::default()
     };
     let mesh = Mesh::new(endpoint.clone(), lookup, Arc::new(NoContacts), config);
+    let rendezvous = Rendezvous::new(
+        endpoint.clone(),
+        RendezvousConfig {
+            scope: args.scope,
+            accept_registrations: true,
+            ..RendezvousConfig::default()
+        },
+    );
     let router = Router::builder(endpoint.clone())
         .accept(MESH_ALPN, mesh)
+        .accept(RENDEZVOUS_ALPN, rendezvous)
         .spawn();
     let invite = Invite {
         id: endpoint.id(),

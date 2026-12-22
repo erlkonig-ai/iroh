@@ -240,3 +240,98 @@ async fn a_registration_ends_with_its_connection() {
         n.router.shutdown().await.ok();
     }
 }
+
+/// One seed endpoint serving both `MESH_ALPN` and `RENDEZVOUS_ALPN` answers
+/// `INTRODUCE`/`FIND_PEERS` and `REGISTER`/`CONNECT` on the same router.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_seed_serves_both_mesh_and_rendezvous() {
+    use std::sync::Arc;
+    use iroh_mesh::{MESH_ALPN, Mesh, MeshConfig, NoContacts};
+
+    let seed_key = MlDsa44SecretKey::from_seed(&[41; 32]).expect("ML-DSA-44 seed");
+    let seed_lookup = MeshLookup::default();
+    let seed_ep = iroh_mesh::endpoint_builder(seed_key, &seed_lookup)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .expect("bind")
+        .bind()
+        .await
+        .expect("bind");
+    let seed_mesh = Mesh::new(
+        seed_ep.clone(),
+        seed_lookup,
+        Arc::new(NoContacts),
+        MeshConfig {
+            scope: Scope::Loopback,
+            accept_introductions: true,
+            ..MeshConfig::default()
+        },
+    );
+    let seed_rdv = Rendezvous::new(
+        seed_ep.clone(),
+        RendezvousConfig {
+            scope: Scope::Loopback,
+            accept_registrations: true,
+            dial_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(5),
+            ..RendezvousConfig::default()
+        },
+    );
+    let seed_router = Router::builder(seed_ep.clone())
+        .accept(MESH_ALPN, seed_mesh.clone())
+        .accept(RENDEZVOUS_ALPN, seed_rdv.clone())
+        .spawn();
+    let seed_addr = EndpointAddr::from_parts(
+        seed_ep.id(),
+        seed_ep.bound_sockets().into_iter().map(TransportAddr::Ip),
+    );
+
+    let a_key = MlDsa44SecretKey::from_seed(&[42; 32]).expect("ML-DSA-44 seed");
+    let a_lookup = MeshLookup::default();
+    let a_ep = iroh_mesh::endpoint_builder(a_key, &a_lookup)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .expect("bind")
+        .bind()
+        .await
+        .expect("bind");
+    let a_mesh = Mesh::new(
+        a_ep.clone(),
+        a_lookup,
+        Arc::new(NoContacts),
+        MeshConfig {
+            scope: Scope::Loopback,
+            ..MeshConfig::default()
+        },
+    );
+    let a_router = Router::builder(a_ep.clone())
+        .accept(MESH_ALPN, a_mesh.clone())
+        .spawn();
+
+    let b = node(43, false).await;
+    let c = node(44, false).await;
+
+    let intro = within("introduce", a_mesh.introduce(seed_addr.clone()))
+        .await
+        .expect("A introduces to dual-protocol seed");
+    assert_eq!(intro.observed, a_ep.bound_sockets()[0]);
+    assert_eq!(seed_mesh.verified_len(), 1);
+
+    let _reg = within("register", c.rendezvous.register(seed_addr.clone()))
+        .await
+        .expect("C registers on dual-protocol seed");
+    eventually("seed holds C", || seed_rdv.registered_len() == 1).await;
+
+    let conn = within(
+        "connect_via",
+        b.rendezvous.connect_via(seed_addr, c.id(), ECHO_ALPN),
+    )
+    .await
+    .expect("B connects to C via dual-protocol seed");
+    assert_eq!(echo(&conn, b"dual-seed").await, b"dual-seed");
+    conn.close(0u32.into(), b"done");
+
+    for r in [seed_router, a_router, b.router, c.router] {
+        r.shutdown().await.ok();
+    }
+}

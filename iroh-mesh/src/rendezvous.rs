@@ -288,6 +288,11 @@ impl Registration {
     pub fn punched(&self) -> usize {
         self.punched.load(Ordering::SeqCst)
     }
+
+    /// Waits until the held registration connection closes.
+    pub async fn closed(&self) {
+        self.conn.closed().await;
+    }
 }
 
 impl Drop for Registration {
