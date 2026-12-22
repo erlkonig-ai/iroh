@@ -2440,6 +2440,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroh-mesh"
+version = "0.1.0"
+dependencies = [
+ "iroh",
+ "n0-future",
+ "rustls",
+ "tokio",
+ "tracing",
+ "xor-routing",
+]
+
+[[package]]
 name = "iroh-metrics"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6118,6 +6130,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7d8a75eaf6557bb84a65ace8609883db44a29951042ada9b393151532e41fcb"
 dependencies = [
  "xml-rs",
+]
+
+[[package]]
+name = "xor-routing"
+version = "0.1.0"
+dependencies = [
+ "blake3",
 ]
 
 [[package]]
